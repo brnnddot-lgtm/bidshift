@@ -1,0 +1,22 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+/build
+next-env.d.ts
+
+# Environment variables (never commit secrets)
+.env
+.env*.local
+.clerk/
+.vercel/
+coverage/
+
+# Debug / OS
+npm-debug.log*
+.DS_Store
+*.tsbuildinfo
