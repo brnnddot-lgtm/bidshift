@@ -10,6 +10,13 @@ export default clerkMiddleware(async (auth, request) => {
   }
 
   if (isApiRoute(request)) {
+    if (
+      request.nextUrl.pathname === "/api/radar/sync" &&
+      request.method === "GET"
+    ) {
+      // Cron sync authenticates via Bearer CRON_SECRET inside GET /api/radar/sync
+      return;
+    }
     const { userId } = await auth();
     if (!userId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

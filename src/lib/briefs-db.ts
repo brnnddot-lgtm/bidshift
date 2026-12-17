@@ -41,6 +41,8 @@ export interface SaveBriefInput {
   profileVersion?: number | null;
   evaluationVersion?: number | null;
   profileSnapshot?: AnalysisProfileSnapshot | null;
+  discoveredOpportunityId?: string | null;
+  contentHash?: string | null;
 }
 
 export interface SavedBriefDetailRecord {
@@ -232,9 +234,10 @@ export async function saveAnalyzedBrief(
   const rows = await query(
     `INSERT INTO briefs (
        id, user_id, pasted_text, source_url, buyer, analysis_json,
-       company_id, profile_version, evaluation_version, profile_snapshot
+       company_id, profile_version, evaluation_version, profile_snapshot,
+       discovered_opportunity_id, content_hash
      )
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::jsonb)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::jsonb, $11, $12)
      RETURNING id, user_id, pasted_text, source_url, buyer, analysis_json,
                company_id, profile_version, evaluation_version, profile_snapshot,
                created_at, updated_at`,
@@ -249,6 +252,8 @@ export async function saveAnalyzedBrief(
       profileVersion,
       evaluationVersion,
       profileSnapshot ? JSON.stringify(profileSnapshot) : null,
+      input.discoveredOpportunityId ?? null,
+      input.contentHash ?? null,
     ]
   );
 

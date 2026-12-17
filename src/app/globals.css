@@ -3059,3 +3059,81 @@ select {
   border-color: var(--bs-sand);
   color: var(--bs-ink);
 }
+
+/* ==========================================================================
+   Phase 3: Opportunity Radar Discovery Workspace
+   ========================================================================== */
+
+.bb-radar-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.bb-radar-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.bb-radar-row {
+  padding: 1rem 1.2rem;
+  border-bottom: 1px solid var(--bb-border);
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+  background: #ffffff;
+  text-align: left;
+  width: 100%;
+  border-left: 3px solid transparent;
+}
+
+.bb-radar-row:hover {
+  background: #fafafa;
+}
+
+.bb-radar-row[data-selected="true"] {
+  background: var(--bs-cloud);
+  border-left-color: var(--bs-flame);
+}
+
+.bb-radar-detail {
+  position: sticky;
+  top: 1.25rem;
+  max-height: calc(100vh - 2.5rem);
+  overflow-y: auto;
+}
+
+.bb-radar-filters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.65rem;
+  padding: 0.85rem 1.25rem;
+  border-bottom: 1px solid var(--bb-border);
+  background: #fcfcfb;
+}
+
+.bb-radar-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  background: var(--bs-cloud);
+  border: 1px solid var(--bb-border);
+  border-radius: 6px;
+}
+
+@media (max-width: 1080px) {
+  .bb-radar-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bb-radar-detail {
+    position: static;
+    max-height: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .bb-radar-meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
