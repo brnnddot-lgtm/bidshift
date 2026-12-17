@@ -1,7 +1,14 @@
 import type { BriefExtraction, UnsupportedFieldFlag } from "./types";
+import { decodeCommonHtmlEntities } from "./radar/normalize";
 
 export function normalizeWhitespace(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return decodeCommonHtmlEntities(text)
+    .replace(/[\u2018\u2019\u201a\u2032]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u2033]/g, '"')
+    .replace(/\u2026/g, "...")
+    .replace(/[\u00a0\u202f\u2009]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 type SourceSegment =

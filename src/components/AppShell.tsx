@@ -2,12 +2,11 @@
 
 import { UserButton } from "@clerk/nextjs";
 import { AnimatePresence, motion } from "framer-motion";
-import { Menu, Plus, Search, X } from "lucide-react";
+import { Menu, Plus, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import React, { useEffect, useState } from "react";
 import {
-  NAV_GROUPS,
   WORKSPACE_MODULES,
   isModulePathActive,
 } from "../lib/navigation";
@@ -37,83 +36,66 @@ export function AppShell({ userLabel, userEmail, children }: AppShellProps) {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
+  const primaryItems = WORKSPACE_MODULES.filter((m) => m.group !== "Workspace");
+  const workspaceItems = WORKSPACE_MODULES.filter((m) => m.group === "Workspace");
+
+  const renderNavLink = (
+    item: (typeof WORKSPACE_MODULES)[number],
+    variant: "desktop" | "mobile",
+    onNavigate?: () => void
+  ) => {
+    const active = isModulePathActive(item, pathname);
+    return (
+      <li key={item.id}>
+        <Link
+          href={item.href}
+          className="bb-sidebar-link"
+          data-active={active}
+          aria-current={active ? "page" : undefined}
+          onClick={onNavigate}
+        >
+          {active && (
+            <motion.span
+              layoutId={`bb-sidebar-active-${variant}`}
+              className="bb-sidebar-active-bar"
+              transition={{ type: "spring", stiffness: 520, damping: 38 }}
+            />
+          )}
+          <ModuleIcon icon={item.id} size={16} />
+          <span style={{ flex: 1 }}>{item.label}</span>
+          {item.id === "notifications" && (
+            <span className="bb-sidebar-dot" aria-hidden="true" />
+          )}
+        </Link>
+      </li>
+    );
+  };
+
   const renderSidebarContent = (
     variant: "desktop" | "mobile",
     onNavigate?: () => void
   ) => (
     <>
-      <div>
+      <div className="bb-sidebar-upper">
         <div className="bb-sidebar-top">
           <div className="bb-sidebar-brand">
             <Link href="/" className="bb-logo-link" onClick={onNavigate}>
               <BidSiftLogo compact />
             </Link>
-            <span className="bb-pill bb-pill-demo">BETA</span>
-          </div>
-
-          <div className="bb-sidebar-actions">
-            <Link
-              href="/analyzer?add=1"
-              className="bb-btn bb-btn-dark"
-              style={{ width: "100%" }}
-              onClick={onNavigate}
-            >
-              <Plus size={15} strokeWidth={2} aria-hidden="true" />
-              Analyze brief
-            </Link>
-
-            <button
-              type="button"
-              className="bb-sidebar-search"
-              onClick={() => {
-                onNavigate?.();
-                setCmdOpen(true);
-              }}
-            >
-              <span className="bb-sidebar-search-left">
-                <Search size={14} strokeWidth={1.75} aria-hidden="true" />
-                <span>Jump to...</span>
-              </span>
-              <kbd className="bb-kbd">⌘K</kbd>
-            </button>
           </div>
         </div>
 
         <nav className="bb-sidebar-nav" aria-label="Workspace navigation">
-          {NAV_GROUPS.map((group) => {
-            const items = WORKSPACE_MODULES.filter((m) => m.group === group);
-            return (
-              <div key={group}>
-                <div className="bb-sidebar-group-title">{group}</div>
-                <ul className="bb-sidebar-list">
-                  {items.map((item) => {
-                    const active = isModulePathActive(item, pathname);
-                    return (
-                      <li key={item.id}>
-                        <Link
-                          href={item.href}
-                          className="bb-sidebar-link"
-                          data-active={active}
-                          aria-current={active ? "page" : undefined}
-                          onClick={onNavigate}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId={`bb-sidebar-active-${variant}`}
-                              className="bb-sidebar-active-bar"
-                              transition={{ type: "spring", stiffness: 520, damping: 38 }}
-                            />
-                          )}
-                          <ModuleIcon icon={item.id} size={16} />
-                          <span>{item.label}</span>
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            );
-          })}
+          <ul className="bb-sidebar-list">
+            {primaryItems.map((item) => renderNavLink(item, variant, onNavigate))}
+          </ul>
+
+          <div className="bb-sidebar-bottom-group">
+            <div className="bb-sidebar-group-title">Workspace</div>
+            <ul className="bb-sidebar-list">
+              {workspaceItems.map((item) => renderNavLink(item, variant, onNavigate))}
+            </ul>
+          </div>
         </nav>
       </div>
 
@@ -121,7 +103,9 @@ export function AppShell({ userLabel, userEmail, children }: AppShellProps) {
         <UserButton />
         <div className="bb-sidebar-user-meta">
           <div className="bb-sidebar-user-name">{userLabel}</div>
-          {userEmail && <div className="bb-sidebar-user-email">{userEmail}</div>}
+          <div className="bb-sidebar-user-email">
+            {userEmail ? "My workspace" : "Personal workspace"}
+          </div>
         </div>
       </div>
     </>

@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
-import { buildCompanyProfileContextFromBundle } from "../company-context";
+import {
+  ANALYSIS_EVALUATION_VERSION,
+  buildCompanyProfileContextFromBundle,
+} from "../company-context";
 import { getCompanyWorkspaceBundle } from "../company-db";
 import type { RawPdfPageExtractor } from "../pdf-extract";
 import { buildBriefTextFromDiscoveredOpportunity } from "../radar/radar-api-handlers";
@@ -18,10 +21,13 @@ import {
   BudgetExceededError,
   DEFAULT_GEMINI_FLASH_LITE_CALL_USD,
   assertWithinAiSpendingLimit,
+  finalizeReservationAndCheckpointCandidates,
   finalizeReservedAiUsage,
+  hasCompletedUsageForJob,
   recordDetailedAiUsage,
   reserveAiBudgetSlot,
 } from "./cost-protection";
+import { extractDeadlineIntelligence } from "./deadline-intelligence";
 import type { DnsLookupFn } from "../radar/url-safety";
 import {
   createUnconfiguredOcrProvider,
@@ -36,8 +42,39 @@ import {
   type RequirementExtractor,
 } from "./requirement-extractor";
 import type { RawExtractedRequirementCandidate } from "./requirement-schema";
+import {
+  buildExtractionPlan,
+  mergeAndDeduplicateCandidates,
+} from "./section-processor";
 import { classifyOpportunityTaxonomy } from "./taxonomy";
 import type { QueryExecutor } from "../briefs-db";
+
+function isUncertainNetworkOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return true;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const msg = err.message.toLowerCase();
+  if (
+    msg.includes("server configuration error") ||
+    msg.includes("(400)") ||
+    msg.includes("(401)") ||
+    msg.includes("(403)") ||
+    msg.includes("(404)")
+  ) {
+    return false;
+  }
+  return (
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("abort") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("(502)") ||
+    msg.includes("(503)") ||
+    msg.includes("(504)") ||
+    msg.includes("empty requirement extraction content")
+  );
+}
 
 export class JobCancelledError extends Error {
   constructor(message = "Analysis job was cancelled.") {
@@ -55,6 +92,7 @@ export interface RunAnalysisWorkflowInput {
   userId: string;
   opportunityId: string;
   forceRefresh?: boolean;
+  isLiveTest?: boolean;
 }
 
 export interface RunAnalysisWorkflowDeps {
@@ -80,6 +118,7 @@ export interface RunAnalysisWorkflowDeps {
   finalizeReservation?: typeof finalizeReservedAiUsage;
   recordUsage?: typeof recordDetailedAiUsage;
   linkWorkspace?: typeof linkOpportunityToWorkspaceForUser;
+  now?: Date;
 }
 
 async function ensureNotCancelled(
@@ -124,6 +163,7 @@ async function defaultFindReusableJobByBundleHash(
           (j.companyId ?? null) === (params.companyId ?? null) &&
           j.profileVersion === params.profileVersion &&
           j.documentBundleHash === params.bundleHash &&
+          (j.evaluationVersion === ANALYSIS_EVALUATION_VERSION) &&
           Boolean(j.extractedRequirements)
       ) ?? null
     );
@@ -135,6 +175,7 @@ async function defaultFindReusableJobByBundleHash(
        AND profile_version = $3
        AND document_bundle_hash = $4
        AND company_id IS NOT DISTINCT FROM $6
+       AND evaluation_version = $7
        AND stage = 'completed'
        AND cancel_requested = FALSE
        AND id != $5
@@ -148,6 +189,7 @@ async function defaultFindReusableJobByBundleHash(
       params.bundleHash,
       params.excludeJobId,
       params.companyId,
+      ANALYSIS_EVALUATION_VERSION,
     ]
   );
   if (!rows[0]) return null;
@@ -180,6 +222,15 @@ export async function runDurableAnalysisWorkflow(
     deps.finalizeReservation ??
     ((p: Parameters<typeof finalizeReservedAiUsage>[0]) =>
       finalizeReservedAiUsage(p, query));
+  const checkCompletedUsage =
+    deps.checkBudget
+      ? null
+      : (jid: string, uid: string) => hasCompletedUsageForJob(jid, uid, query);
+  const finalizeAndCheckpoint =
+    deps.finalizeReservation
+      ? null
+      : (p: Parameters<typeof finalizeReservationAndCheckpointCandidates>[0]) =>
+          finalizeReservationAndCheckpointCandidates(p, query);
   const recordUsage =
     deps.recordUsage ??
     ((p: Parameters<typeof recordDetailedAiUsage>[0]) =>
@@ -261,8 +312,16 @@ export async function runDurableAnalysisWorkflow(
       }
     );
 
-    // Check reusable document bundle cache BEFORE any paid AI call (even on forceRefresh
-    // if upstream documents hashed identically for the same profileVersion).
+    const plan = buildExtractionPlan(docResult.documents);
+    const deadlineReport = extractDeadlineIntelligence({
+      documents: docResult.documents,
+      crossSectionResolutions: plan.coverage.crossReferencesResolved,
+      fallbackDeadlineIso: context.opp.submissionDeadlineAt,
+      fallbackDeadlineDisplay: context.opp.deadlineDisplay,
+      now: deps.now,
+    });
+
+    // Check reusable versioned document bundle cache BEFORE any paid AI call
     const cachedJob = await runStep("check-analysis-bundle-cache", async () => {
       await ensureNotCancelled(input.jobId, input.userId, query);
       return deps.findReusableBundleForHash
@@ -317,6 +376,7 @@ export async function runDurableAnalysisWorkflow(
           cacheHit: true,
           estimatedCostUsd: 0,
           status: "cache_hit",
+          isLiveTest: Boolean(input.isLiveTest),
         });
 
         const completed = await updateAnalysisJobProgress(
@@ -361,6 +421,20 @@ export async function runDurableAnalysisWorkflow(
           };
         }
 
+        // Extra retry guard: refuse to issue a second paid call if usage was already completed for this job.
+        if (checkCompletedUsage) {
+          const priorCharge = await checkCompletedUsage(input.jobId, input.userId);
+          if (priorCharge) {
+            return {
+              candidates: currentJob.rawCandidates ?? [],
+              model: priorCharge.providerModel || (currentJob.providerModel ?? extractor.modelId),
+              promptTokens: 0,
+              completionTokens: 0,
+              estimatedCostUsd: priorCharge.estimatedCostUsd,
+            };
+          }
+        }
+
         await updateAnalysisJobProgress(
           {
             jobId: input.jobId,
@@ -371,77 +445,288 @@ export async function runDurableAnalysisWorkflow(
           query
         );
 
-        let reservationId: string | null = null;
-        if (reserveBudget) {
-          const res = await reserveBudget({
-            userId: input.userId,
-            jobId: input.jobId,
-            opportunityId: context.opp.id,
-            contentHash: docResult.bundleHash,
-            profileVersion: profile.profileVersion,
-            providerModel: extractor.modelId,
-          });
-          reservationId = res.reservationId;
-        } else {
-          await checkBudget(input.userId, DEFAULT_GEMINI_FLASH_LITE_CALL_USD);
+        if (plan.chunks.length === 0) {
+          return {
+            candidates: [],
+            model: extractor.modelId,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedCostUsd: 0,
+          };
         }
 
-        try {
-          const extracted = await extractor.extractRequirements({
-            opportunity: context.opp,
-            documents: docResult.documents,
-          });
+        const passCandidates: RawExtractedRequirementCandidate[][] = [];
+        let totalPromptTokens = 0;
+        let totalCompletionTokens = 0;
+        let totalCostUsd = 0;
+        let finalModel = extractor.modelId;
+        let totalProviderCalls = 0;
+        const MAX_TOTAL_CALLS_PER_JOB = 6;
+        const MAX_CONTINUATIONS_PER_CHUNK = 1;
 
-          // Persist raw candidates immediately so any subsequent retry avoids re-calling the LLM
-          await updateAnalysisJobProgress(
-            {
-              jobId: input.jobId,
-              userId: input.userId,
-              stage: "extracting_requirements",
-              providerModel: extracted.model,
-              estimatedCostUsd: extracted.estimatedCostUsd,
-              rawCandidates: extracted.candidates,
-            },
-            query
-          );
+        for (let i = 0; i < plan.chunks.length; i++) {
+          const chunk = plan.chunks[i];
+          await ensureNotCancelled(input.jobId, input.userId, query);
 
-          if (reservationId) {
-            await finalizeReservation({
-              reservationId,
-              userId: input.userId,
-              promptTokens: extracted.promptTokens,
-              completionTokens: extracted.completionTokens,
-              estimatedCostUsd: extracted.estimatedCostUsd,
-              status: "completed",
-            });
-          } else {
-            await recordUsage({
-              userId: input.userId,
-              jobId: input.jobId,
-              opportunityId: context.opp.id,
-              contentHash: docResult.bundleHash,
-              profileVersion: profile.profileVersion,
-              providerModel: extracted.model,
-              cacheHit: false,
-              promptTokens: extracted.promptTokens,
-              completionTokens: extracted.completionTokens,
-              estimatedCostUsd: extracted.estimatedCostUsd,
-              status: "completed",
-            });
+          if (totalProviderCalls >= MAX_TOTAL_CALLS_PER_JOB) {
+            plan.coverage.coverageComplete = false;
+            plan.coverage.chunksExecuted = i;
+            plan.coverage.incompleteReasons.push(
+              `Execution cap (${MAX_TOTAL_CALLS_PER_JOB} calls) reached before pass ${chunk.chunkIndex}/${plan.chunks.length}.`
+            );
+            break;
           }
 
-          return extracted;
-        } catch (err) {
-          if (reservationId) {
-            await finalizeReservation({
-              reservationId,
-              userId: input.userId,
-              status: "released",
-              estimatedCostUsd: 0,
-            }).catch(() => undefined);
+          let reservationId: string | null = null;
+          try {
+            if (reserveBudget) {
+              const res = await reserveBudget({
+                userId: input.userId,
+                jobId: input.jobId,
+                opportunityId: context.opp.id,
+                contentHash: docResult.bundleHash,
+                profileVersion: profile.profileVersion,
+                providerModel: extractor.modelId,
+                isLiveTest: Boolean(input.isLiveTest),
+                passIndex: chunk.chunkIndex,
+                sectionScope: chunk.sectionScope,
+              });
+              reservationId = res.reservationId;
+            } else {
+              await checkBudget(input.userId, DEFAULT_GEMINI_FLASH_LITE_CALL_USD);
+            }
+          } catch (budgetErr) {
+            if (budgetErr instanceof BudgetExceededError && i > 0) {
+              plan.coverage.coverageComplete = false;
+              plan.coverage.chunksExecuted = i;
+              plan.coverage.incompleteReasons.push(
+                `Multi-pass budget ceiling reached before pass ${chunk.chunkIndex}/${plan.chunks.length}.`
+              );
+              break;
+            }
+            throw budgetErr;
           }
-          throw err;
+
+          let providerResponded = false;
+          let chunkComplete = true;
+          let passPromptTokens = 0;
+          let passCompletionTokens = 0;
+          try {
+            totalProviderCalls++;
+            const extracted = await extractor.extractRequirements({
+              opportunity: context.opp,
+              documents: docResult.documents,
+              sections: chunk.sections,
+              passIndex: chunk.chunkIndex,
+              totalPasses: plan.chunks.length,
+              sectionScope: chunk.sectionScope,
+            });
+            providerResponded = true;
+
+            passCandidates.push(extracted.candidates);
+            totalPromptTokens += extracted.promptTokens;
+            totalCompletionTokens += extracted.completionTokens;
+            passPromptTokens = extracted.promptTokens;
+            passCompletionTokens = extracted.completionTokens;
+            totalCostUsd = Number((totalCostUsd + extracted.estimatedCostUsd).toFixed(6));
+            finalModel = extracted.model;
+            plan.coverage.chunksExecuted = i + 1;
+
+            if (extracted.outputTruncated) {
+              // Finalize initial chunk reservation cleanly before attempting bounded continuation
+              if (reservationId) {
+                await finalizeReservation({
+                  reservationId,
+                  userId: input.userId,
+                  promptTokens: extracted.promptTokens,
+                  completionTokens: extracted.completionTokens,
+                  estimatedCostUsd: extracted.estimatedCostUsd,
+                  status: "completed",
+                });
+                reservationId = null;
+              } else {
+                await recordUsage({
+                  userId: input.userId,
+                  jobId: input.jobId,
+                  opportunityId: context.opp.id,
+                  contentHash: docResult.bundleHash,
+                  profileVersion: profile.profileVersion,
+                  providerModel: extracted.model,
+                  cacheHit: false,
+                  promptTokens: extracted.promptTokens,
+                  completionTokens: extracted.completionTokens,
+                  estimatedCostUsd: extracted.estimatedCostUsd,
+                  status: "completed",
+                  isLiveTest: Boolean(input.isLiveTest),
+                });
+              }
+
+              let contDone = false;
+              let contCount = 0;
+              while (
+                contCount < MAX_CONTINUATIONS_PER_CHUNK &&
+                !contDone &&
+                totalProviderCalls < MAX_TOTAL_CALLS_PER_JOB
+              ) {
+                contCount++;
+                await ensureNotCancelled(input.jobId, input.userId, query);
+                let contReservationId: string | null = null;
+                try {
+                  if (reserveBudget) {
+                    const contRes = await reserveBudget({
+                      userId: input.userId,
+                      jobId: input.jobId,
+                      opportunityId: context.opp.id,
+                      contentHash: docResult.bundleHash,
+                      profileVersion: profile.profileVersion,
+                      providerModel: extractor.modelId,
+                      isLiveTest: Boolean(input.isLiveTest),
+                      passIndex: chunk.chunkIndex,
+                      sectionScope: `${chunk.sectionScope} [continuation]`.slice(0, 120),
+                    });
+                    contReservationId = contRes.reservationId;
+                  } else {
+                    await checkBudget(input.userId, DEFAULT_GEMINI_FLASH_LITE_CALL_USD);
+                  }
+                } catch {
+                  break;
+                }
+
+                let contResponded = false;
+                try {
+                  totalProviderCalls++;
+                  const alreadyTexts = mergeAndDeduplicateCandidates(passCandidates).map(
+                    (c) => c.originalRequirementText
+                  );
+                  const contOut = await extractor.extractRequirements({
+                    opportunity: context.opp,
+                    documents: docResult.documents,
+                    sections: chunk.sections,
+                    passIndex: chunk.chunkIndex,
+                    totalPasses: plan.chunks.length,
+                    sectionScope: `${chunk.sectionScope} [continuation]`,
+                    alreadyExtractedTexts: alreadyTexts,
+                  });
+                  contResponded = true;
+
+                  passCandidates.push(contOut.candidates);
+                  totalPromptTokens += contOut.promptTokens;
+                  totalCompletionTokens += contOut.completionTokens;
+                  totalCostUsd = Number((totalCostUsd + contOut.estimatedCostUsd).toFixed(6));
+                  finalModel = contOut.model;
+                  contDone = !contOut.outputTruncated;
+
+                  if (contReservationId) {
+                    await finalizeReservation({
+                      reservationId: contReservationId,
+                      userId: input.userId,
+                      promptTokens: contOut.promptTokens,
+                      completionTokens: contOut.completionTokens,
+                      estimatedCostUsd: contOut.estimatedCostUsd,
+                      status: "completed",
+                    });
+                  } else {
+                    await recordUsage({
+                      userId: input.userId,
+                      jobId: input.jobId,
+                      opportunityId: context.opp.id,
+                      contentHash: docResult.bundleHash,
+                      profileVersion: profile.profileVersion,
+                      providerModel: contOut.model,
+                      cacheHit: false,
+                      promptTokens: contOut.promptTokens,
+                      completionTokens: contOut.completionTokens,
+                      estimatedCostUsd: contOut.estimatedCostUsd,
+                      status: "completed",
+                      isLiveTest: Boolean(input.isLiveTest),
+                    });
+                  }
+                } catch (contErr) {
+                  if (contReservationId && !contResponded) {
+                    const uncertain = isUncertainNetworkOrTimeoutError(contErr);
+                    await finalizeReservation({
+                      reservationId: contReservationId,
+                      userId: input.userId,
+                      status: uncertain ? "uncertain_timeout" : "released",
+                      estimatedCostUsd: uncertain ? undefined : 0,
+                    }).catch(() => undefined);
+                  }
+                  break;
+                }
+              }
+
+              if (!contDone) {
+                chunkComplete = false;
+                plan.coverage.coverageComplete = false;
+                plan.coverage.incompleteReasons.push(
+                  `Model output remained truncated after bounded continuation on pass ${chunk.chunkIndex}/${plan.chunks.length}.`
+                );
+              }
+            }
+
+            const isFinalPass = i === plan.chunks.length - 1 || !chunkComplete;
+            const mergedSoFar = mergeAndDeduplicateCandidates(passCandidates);
+
+            if (reservationId && isFinalPass && finalizeAndCheckpoint) {
+              await finalizeAndCheckpoint({
+                reservationId,
+                userId: input.userId,
+                jobId: input.jobId,
+                providerModel: finalModel,
+                promptTokens: passPromptTokens,
+                completionTokens: passCompletionTokens,
+                estimatedCostUsd: totalCostUsd,
+                candidatesJson: JSON.stringify(mergedSoFar),
+              });
+            } else {
+              if (reservationId) {
+                await finalizeReservation({
+                  reservationId,
+                  userId: input.userId,
+                  promptTokens: passPromptTokens,
+                  completionTokens: passCompletionTokens,
+                  estimatedCostUsd: extracted.estimatedCostUsd,
+                  status: "completed",
+                });
+              }
+
+              if (isFinalPass) {
+                await updateAnalysisJobProgress(
+                  {
+                    jobId: input.jobId,
+                    userId: input.userId,
+                    stage: "extracting_requirements",
+                    providerModel: finalModel,
+                    estimatedCostUsd: totalCostUsd,
+                    rawCandidates: mergedSoFar,
+                    evaluationVersion: ANALYSIS_EVALUATION_VERSION,
+                    extractionMode: plan.mode,
+                  },
+                  query
+                );
+              }
+            }
+          } catch (err) {
+            if (reservationId && !providerResponded) {
+              const uncertain = isUncertainNetworkOrTimeoutError(err);
+              await finalizeReservation({
+                reservationId,
+                userId: input.userId,
+                status: uncertain ? "uncertain_timeout" : "released",
+                estimatedCostUsd: uncertain ? undefined : 0,
+              }).catch(() => undefined);
+            }
+            throw err;
+          }
         }
+
+        return {
+          candidates: mergeAndDeduplicateCandidates(passCandidates),
+          model: finalModel,
+          promptTokens: totalPromptTokens,
+          completionTokens: totalCompletionTokens,
+          estimatedCostUsd: totalCostUsd,
+        };
       }
     );
 
@@ -476,6 +761,9 @@ export async function runDurableAnalysisWorkflow(
             extractionOutput.candidates as RawExtractedRequirementCandidate[],
           profile,
           bundle: context.bundle,
+          coverage: plan.coverage,
+          deadlineReport,
+          now: deps.now,
         });
 
         await updateAnalysisJobProgress(
@@ -524,6 +812,11 @@ export async function runDurableAnalysisWorkflow(
           estimatedCostUsd: extractionOutput.estimatedCostUsd,
           providerModel: extractionOutput.model,
           extractedRequirements: evaluatedBundle,
+          evaluationVersion: ANALYSIS_EVALUATION_VERSION,
+          extractionMode: plan.mode,
+          coverageReport: plan.coverage,
+          deadlineReport,
+          dimensionAssessments: evaluatedBundle.dimensionAssessments ?? null,
           analysisSummary: {
             overallEligibility: evaluatedBundle.overallEligibility,
             decisionRecommendation: evaluatedBundle.decisionRecommendation,

@@ -7,12 +7,17 @@ import {
   extractPdfTextWithPages,
   type RawPdfPageExtractor,
 } from "../pdf-extract";
-import { stripHtmlToCleanText } from "../radar/normalize";
+import {
+  decodeCommonHtmlEntities,
+  stripHtmlToCleanText,
+} from "../radar/normalize";
 import type { DiscoveredOpportunityRecord } from "../radar/types";
 import {
   ExternalUrlValidationError,
+  ResponseSizeLimitError,
   assertSafeExternalFetchUrl,
   assertSafeResolvedPublicAddress,
+  pinnedHttpsGetSingleHop,
   type DnsLookupFn,
 } from "../radar/url-safety";
 
@@ -168,8 +173,9 @@ export function sanitizeUntrustedDocumentText(rawText: string): {
   sanitizedText: string;
   securityFlags: string[];
 } {
-  // Remove invisible zero-width and directional override control characters
-  const stripped = rawText
+  // Remove invisible zero-width and directional override control characters and decode named HTML entities
+  const decoded = decodeCommonHtmlEntities(rawText);
+  const stripped = decoded
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ");
 
@@ -249,6 +255,7 @@ function looksLikePdf(url: string, mimeType: string | null, bytes: Uint8Array): 
 export interface SafeFetchDocumentResult {
   finalUrl: string;
   finalHost: string;
+  remoteAddress: string | null;
   mimeType: string | null;
   bytes: Uint8Array;
 }
@@ -314,59 +321,97 @@ export async function fetchExternalDocumentSafely(
     allowedHosts?: readonly string[];
   } = {}
 ): Promise<SafeFetchDocumentResult> {
-  const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxBytes = options.maxBytes ?? MAX_PDF_BYTES;
+  const requestHeaders = {
+    Accept: "application/pdf, text/html, application/json, text/plain;q=0.9",
+    "User-Agent": "BidSift-DocumentIntelligence/1.0 (+https://bidsift.app)",
+  };
 
   let currentParsed = assertSafeExternalFetchUrl(rawUrl, options.allowedHosts);
-  await assertSafeResolvedPublicAddress(currentParsed.hostname, options.dnsLookup);
+  if (options.fetchImpl) {
+    await assertSafeResolvedPublicAddress(currentParsed.hostname, options.dnsLookup);
+  }
   let currentUrl = currentParsed.toString();
   const maxRedirects = 3;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await fetchImpl(currentUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        Accept: "application/pdf, text/html, application/json, text/plain;q=0.9",
-        "User-Agent": "BidSift-DocumentIntelligence/1.0 (+https://bidsift.app)",
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let status: number;
+    let headers: Headers;
+    let remoteAddress: string | null = null;
+    let preReadBytes: Uint8Array | null = null;
+    let rawResponse: Response | null = null;
 
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
+    if (!options.fetchImpl) {
+      let pinnedRes;
+      try {
+        pinnedRes = await pinnedHttpsGetSingleHop(currentParsed, {
+          dnsLookup: options.dnsLookup,
+          headers: requestHeaders,
+          timeoutMs,
+          maxBytes,
+          allowedHosts: options.allowedHosts,
+        });
+      } catch (err) {
+        if (err instanceof ResponseSizeLimitError) {
+          throw new PdfExtractionError(413, err.message);
+        }
+        throw err;
+      }
+      status = pinnedRes.status;
+      headers = pinnedRes.headers;
+      remoteAddress = pinnedRes.remoteAddress;
+      preReadBytes = pinnedRes.body;
+    } else {
+      const res = await options.fetchImpl(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: requestHeaders,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      status = res.status;
+      headers = res.headers;
+      rawResponse = res;
+    }
+
+    if (status >= 300 && status < 400) {
+      const location = headers.get("location");
       if (!location) {
-        throw new Error(`Redirect (${res.status}) without Location header.`);
+        throw new Error(`Redirect (${status}) without Location header.`);
       }
       if (hop === maxRedirects) {
         throw new Error("Exceeded maximum allowed HTTP redirects.");
       }
       const nextRaw = new URL(location, currentUrl).toString();
       currentParsed = assertSafeExternalFetchUrl(nextRaw, options.allowedHosts);
-      await assertSafeResolvedPublicAddress(currentParsed.hostname, options.dnsLookup);
+      if (options.fetchImpl) {
+        await assertSafeResolvedPublicAddress(
+          currentParsed.hostname,
+          options.dnsLookup
+        );
+      }
       currentUrl = currentParsed.toString();
       continue;
     }
 
-    if (res.status === 401 || res.status === 403) {
+    if (status === 401 || status === 403) {
       throw new ExternalUrlValidationError(
-        `Access restricted by source (${res.status}). BidSift will not bypass login or access controls.`
+        `Access restricted by source (${status}). BidSift will not bypass login or access controls.`
       );
     }
 
-    if (!res.ok) {
-      throw new Error(`Upstream returned HTTP ${res.status} while retrieving document.`);
+    if (status < 200 || status >= 300) {
+      throw new Error(`Upstream returned HTTP ${status} while retrieving document.`);
     }
 
-    const mimeType = res.headers.get("content-type");
+    const mimeType = headers.get("content-type");
     if (isDisallowedFileType(currentUrl, mimeType)) {
       throw new ExternalUrlValidationError(
         `Rejected unsupported or potentially unsafe file type (${mimeType ?? "executable extension"}).`
       );
     }
 
-    const declaredLen = Number(res.headers.get("content-length") ?? "0");
+    const declaredLen = Number(headers.get("content-length") ?? "0");
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       throw new PdfExtractionError(
         413,
@@ -374,13 +419,17 @@ export async function fetchExternalDocumentSafely(
       );
     }
 
-    const buffer = await readResponseBytesBounded(res, maxBytes);
+    const buffer =
+      preReadBytes ?? (await readResponseBytesBounded(rawResponse!, maxBytes));
 
     const parsedFinal = new URL(currentUrl);
     return {
       finalUrl: currentUrl,
       finalHost: parsedFinal.hostname.toLowerCase(),
-      mimeType: mimeType ? mimeType.split(";")[0]?.trim().toLowerCase() ?? null : null,
+      remoteAddress,
+      mimeType: mimeType
+        ? mimeType.split(";")[0]?.trim().toLowerCase() ?? null
+        : null,
       bytes: buffer,
     };
   }
@@ -948,23 +997,46 @@ export async function retrieveAndProcessOpportunityDocuments(
   }
 
   // Always preserve official structured notice metadata as an explicit fallback document
-  // if zero usable full-text documents were extracted from remote URLs.
-  const hasUsableExtractedDoc = documents.some(
-    (d) =>
-      (d.extractionStatus === "extracted" || d.extractionStatus === "ocr_completed") &&
-      Boolean(d.extractedText)
-  );
+  // if the primary notice / PDFs produced zero usable full-text OR only thin SPA/nav shells (<800 chars)
+  // while the official API/listing description has substantially richer notice content
+  // (preventing noisy third-party homepage links like https://mepa.gov.ge/ from masking SPA shells).
+  const fallbackText = opts.noticeDescriptionFallbackText?.trim() ?? "";
+  const fallbackNonWhitespace = fallbackText.replace(/\s+/g, "").length;
+  const primaryOrPdfExtractedChars = documents.reduce((maxLen, d) => {
+    const isPrimaryOrPdf =
+      d.documentRole === "primary_notice" ||
+      d.mimeType === "application/pdf" ||
+      d.sourceUrl.toLowerCase().endsWith(".pdf");
+    if (
+      !isPrimaryOrPdf ||
+      (d.extractionStatus !== "extracted" && d.extractionStatus !== "ocr_completed") ||
+      !d.extractedText
+    ) {
+      return maxLen;
+    }
+    const strippedLen = d.extractedText
+      .replace(/--- PAGE \d+ ---/g, "")
+      .replace(/\s+/g, "")
+      .length;
+    return Math.max(maxLen, strippedLen);
+  }, 0);
 
-  if (!hasUsableExtractedDoc && opts.noticeDescriptionFallbackText?.trim()) {
-    const cleanedFallback = sanitizeUntrustedDocumentText(
-      opts.noticeDescriptionFallbackText.trim()
-    );
+  const shouldAttachOfficialListingRecord =
+    fallbackNonWhitespace > 0 &&
+    (primaryOrPdfExtractedChars === 0 ||
+      (primaryOrPdfExtractedChars < 800 &&
+        fallbackNonWhitespace >= Math.max(250, primaryOrPdfExtractedChars * 2)));
+
+  if (shouldAttachOfficialListingRecord) {
+    const cleanedFallback = sanitizeUntrustedDocumentText(fallbackText);
     const markedFallback = `--- PAGE 1 ---\n${cleanedFallback.sanitizedText}`;
     const fallbackHash = computeSha256Hex(markedFallback);
-    const cachedFallback = await findCachedDocumentByHashOrUrl(
-      { userId: opts.userId, documentHash: fallbackHash },
-      query
-    );
+    const cachedFallback = !opts.forceRefresh
+      ? await findCachedDocumentByHashOrUrl(
+          { userId: opts.userId, documentHash: fallbackHash },
+          query
+        )
+      : null;
     if (cachedFallback) {
       cacheHits++;
       documents.push({ ...cachedFallback, cacheHit: true });

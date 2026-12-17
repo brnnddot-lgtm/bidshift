@@ -56,13 +56,13 @@ export default async function OpportunitiesPage() {
   return (
     <div>
       <PageHeader
-        kicker="< OPPORTUNITY RADAR >"
+        kicker="Workspace  ›  Opportunities"
         title="Opportunities"
-        subtitle="Discover live international & UK tenders matched deterministically against your Company DNA before running paid AI qualification."
+        subtitle="Discover live tenders that match your business, capabilities, and target markets."
         actions={
           <Link href="/analyzer?add=1" className="bb-btn bb-btn-dark">
             <Plus size={14} strokeWidth={2} aria-hidden="true" />
-            Manual brief
+            Add tender
           </Link>
         }
       />

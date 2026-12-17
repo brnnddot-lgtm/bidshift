@@ -32,6 +32,7 @@ const MONTHS: Record<string, number> = {
 const TIMEZONE_OFFSETS: Record<string, [number, number]> = {
   UTC: [0, 0],
   GMT: [0, 0],
+  TU: [0, 0],
   Z: [0, 0],
   CET: [60, 60],
   CEST: [120, 120],
@@ -42,6 +43,8 @@ const TIMEZONE_OFFSETS: Record<string, [number, number]> = {
   WEST: [60, 60],
   BST: [60, 60],
   IST: [330, 330],
+  ECT: [-240, -240],
+  "EASTERN CARIBBEAN TIME": [-240, -240],
   EST: [-300, -300],
   EDT: [-240, -240],
   ET: [-300, -240],
@@ -63,31 +66,92 @@ function pad2(n: number): string {
 }
 
 export function extractExplicitTimezone(text: string): string | null {
-  const namedTzMatch = text.match(/\b(Eastern Time|Central Time|Pacific Time|Mountain Time)\b/i);
+  const namedTzMatch = text.match(
+    /\b(Eastern Caribbean Time|Bangladesh Standard Time|South Sudan Time|Eastern Time|Central Time|Pacific Time|Mountain Time)\b/i
+  );
   if (namedTzMatch) {
     const upper = namedTzMatch[1].toUpperCase();
+    if (upper === "EASTERN CARIBBEAN TIME") return "ECT";
+    if (upper === "BANGLADESH STANDARD TIME") return "UTC+6";
+    if (upper === "SOUTH SUDAN TIME") return "CAT";
     if (upper === "EASTERN TIME") return "EASTERN TIME";
     if (upper === "CENTRAL TIME") return "CENTRAL TIME";
     if (upper === "PACIFIC TIME") return "PT";
     if (upper === "MOUNTAIN TIME") return "MT";
   }
 
+  const offsetMatch = text.match(/\b(?:UTC|GMT|TU)\s*([+-]\s*\d{1,2}(?::?\d{2})?)\b/i);
+  if (offsetMatch) {
+    return `UTC${offsetMatch[1].replace(/\s+/g, "")}`;
+  }
+
   const abbrMatch = text.match(
-    /\b(UTC|GMT|CET|CEST|EET|EEST|EAT|WET|WEST|BST|IST|EST|EDT|ET|CST|CDT|CT|MST|MDT|MT|PST|PDT|PT)\b(?!\s*[+-])/i
+    /\b(UTC|GMT|TU|CET|CEST|EET|EEST|EAT|WET|WEST|BST|IST|ECT|EST|EDT|ET|CST|CDT|CT|MST|MDT|MT|PST|PDT|PT)\b(?!\s*[+-])/i
   );
   if (abbrMatch) {
     return abbrMatch[1].toUpperCase();
   }
 
-  const offsetMatch = text.match(/\b(?:UTC|GMT)\s*([+-]\d{1,2}(?::?\d{2})?)\b/i);
-  if (offsetMatch) {
-    return `UTC${offsetMatch[1]}`;
+  // 4. Written ordinal form: "fourteenth day of September, 2026"
+  const writtenMatch = text.match(
+    /\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first|twenty-second|twenty-third|twenty-fourth|twenty-fifth|twenty-sixth|twenty-seventh|twenty-eighth|twenty-ninth|thirtieth|thirty-first)\s+day\s+of\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(\d{4})\b/i
+  );
+  if (writtenMatch) {
+    const day = WRITTEN_DAY_WORDS[writtenMatch[1].toLowerCase()];
+    const month = MONTHS[writtenMatch[2].toLowerCase()];
+    const year = Number(writtenMatch[3]);
+    if (day && month) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
   }
 
   return null;
 }
 
+const WRITTEN_DAY_WORDS: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  eleventh: 11,
+  twelfth: 12,
+  thirteenth: 13,
+  fourteenth: 14,
+  fifteenth: 15,
+  sixteenth: 16,
+  seventeenth: 17,
+  eighteenth: 18,
+  nineteenth: 19,
+  twentieth: 20,
+  "twenty-first": 21,
+  "twenty-second": 22,
+  "twenty-third": 23,
+  "twenty-fourth": 24,
+  "twenty-fifth": 25,
+  "twenty-sixth": 26,
+  "twenty-seventh": 27,
+  "twenty-eighth": 28,
+  "twenty-ninth": 29,
+  thirtieth: 30,
+  "thirty-first": 31,
+};
+
 export function parseDateIsoFromText(text: string): string | null {
+  // 0. For "extended from <old date> to/until <new date>" clauses, prefer the extended target date
+  const extendedTarget = text.match(
+    /\b(?:extended|postponed|moved|revised|amended)\b[^.\n]{0,60}\b(?:to|until)\s+(?:the\s+)?(.+)/i
+  );
+  if (extendedTarget) {
+    const targetIso = parseDateIsoFromText(extendedTarget[1]);
+    if (targetIso) return targetIso;
+  }
+
   // 1. YYYY-MM-DD
   const isoMatch = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
   if (isoMatch) {
@@ -120,13 +184,26 @@ export function parseDateIsoFromText(text: string): string | null {
     }
   }
 
+  // 4. Written ordinal form: "fourteenth day of September, 2026"
+  const writtenMatch = text.match(
+    /\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first|twenty-second|twenty-third|twenty-fourth|twenty-fifth|twenty-sixth|twenty-seventh|twenty-eighth|twenty-ninth|thirtieth|thirty-first)\s+day\s+of\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(\d{4})\b/i
+  );
+  if (writtenMatch) {
+    const day = WRITTEN_DAY_WORDS[writtenMatch[1].toLowerCase()];
+    const month = MONTHS[writtenMatch[2].toLowerCase()];
+    const year = Number(writtenMatch[3]);
+    if (day && month) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
   return null;
 }
 
 export function parseTime24hFromText(text: string): string | null {
-  // 12-hour format with am/pm (e.g., "4:00 p.m.", "12 p.m.", "5:00 PM")
+  // 12-hour format with am/pm (e.g., "4:00 p.m.", "5.00 P.M", "3:00:00 PM", "12 p.m.", "5:00 PM")
   const ampmMatch = text.match(
-    /\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i
+    /\b(\d{1,2})(?:[:.](\d{2})(?:[:.]\d{2})?)?\s*(a\.?m\.?|p\.?m\.?)\b/i
   );
   if (ampmMatch) {
     let hour = Number(ampmMatch[1]);
@@ -142,10 +219,29 @@ export function parseTime24hFromText(text: string): string | null {
     }
   }
 
-  // 24-hour format HH:MM or HH.MM (e.g., "18.00 CET", "23:59 CET")
-  const h24Match = text.match(/\b([01]?\d|2[0-3])[:.]([0-5]\d)\b/);
+  // 24-hour format HH:MM, HH :MM (French spacing), or HH.MM (e.g., "18.00 CET", "23:59 CET", "16 :00")
+  const h24Match = text.match(/\b([01]?\d|2[0-3])(?:\s*:\s*|\.)([0-5]\d)\b/);
   if (h24Match) {
     return `${pad2(Number(h24Match[1]))}:${h24Match[2]}`;
+  }
+
+  // French / European "16 heures", "16 heures 30", "16h00", "16h"
+  const frTimeMatch = text.match(/\b([01]?\d|2[0-3])\s*(?:heures?|h)(?:\s*([0-5]\d))?\b/i);
+  if (frTimeMatch) {
+    return `${pad2(Number(frTimeMatch[1]))}:${frTimeMatch[2] ?? "00"}`;
+  }
+
+  // 4. Written ordinal form: "fourteenth day of September, 2026"
+  const writtenMatch = text.match(
+    /\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first|twenty-second|twenty-third|twenty-fourth|twenty-fifth|twenty-sixth|twenty-seventh|twenty-eighth|twenty-ninth|thirtieth|thirty-first)\s+day\s+of\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(\d{4})\b/i
+  );
+  if (writtenMatch) {
+    const day = WRITTEN_DAY_WORDS[writtenMatch[1].toLowerCase()];
+    const month = MONTHS[writtenMatch[2].toLowerCase()];
+    const year = Number(writtenMatch[3]);
+    if (day && month) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
   }
 
   return null;

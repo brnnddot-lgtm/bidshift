@@ -5,7 +5,7 @@ import type {
 } from "./company-dna-types";
 import type { QueryExecutor } from "./briefs-db";
 
-export const ANALYSIS_EVALUATION_VERSION = 2;
+export const ANALYSIS_EVALUATION_VERSION = 4;
 
 export interface CompanyProfileContext {
   source: "database" | "fixture" | "unconfigured";
@@ -29,6 +29,13 @@ export interface CompanyProfileContext {
   verifiedLanguages: string[];
   verifiedCapabilities: string[];
   verifiedCertifications: string[];
+  verifiedInsurance?: string[];
+  verifiedRegistrations?: string[];
+  foundedYear?: number | null;
+  yearsActive?: number | null;
+  isSme?: boolean | null;
+  verifiedTurnoverUsd?: number | null;
+  verifiedLiquidityRatio?: number | null;
   unverifiedCredentials: string[];
   verifiedReferences: string[];
   verifiedReferencesCount: number;
@@ -163,6 +170,60 @@ export function buildCompanyProfileContextFromBundle(
     )
   );
 
+  const verifiedInsurance = Array.from(
+    new Set(
+      capabilities
+        .filter((c) => c.category === "insurance" && c.verified)
+        .map((c) => c.name.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const verifiedRegistrations = Array.from(
+    new Set(
+      capabilities
+        .filter((c) => c.category === "registration" && c.verified)
+        .map((c) => c.name.trim())
+        .filter(Boolean)
+    )
+  );
+
+  let verifiedTurnoverUsd: number | null = null;
+  let verifiedLiquidityRatio: number | null = null;
+  for (const cap of capabilities) {
+    if (!cap.verified) continue;
+    const text = `${cap.name} ${cap.evidenceNote ?? ""}`;
+    const revMatch = text.match(
+      /\b(?:turnover|revenue)\b[^0-9]{0,20}(?:usd|\$)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k)?\b/i
+    );
+    if (revMatch) {
+      let val = Number(revMatch[1].replace(/,/g, ""));
+      const unit = (revMatch[2] ?? "").toLowerCase();
+      if (unit === "m" || unit === "million") val *= 1_000_000;
+      else if (unit === "k") val *= 1_000;
+      if (Number.isFinite(val) && val > 0) {
+        verifiedTurnoverUsd = Math.max(verifiedTurnoverUsd ?? 0, val);
+      }
+    }
+    const liqMatch = text.match(/\bliquidity(?:\s+ratio)?\s*(?:>=|:)?\s*(\d+(?:\.\d+)?)\b/i);
+    if (liqMatch) {
+      const ratio = Number(liqMatch[1]);
+      if (Number.isFinite(ratio)) verifiedLiquidityRatio = ratio;
+    }
+  }
+
+  let isSme: boolean | null = null;
+  if (company.employeeCount) {
+    const nums = Array.from(company.employeeCount.matchAll(/\d+/g)).map((m) => Number(m[0]));
+    if (nums.length > 0) {
+      const upper = Math.max(...nums);
+      isSme = upper <= 250;
+    }
+  }
+  const foundedYear = company.foundedYear ?? null;
+  const yearsActive =
+    foundedYear !== null ? Math.max(0, new Date().getUTCFullYear() - foundedYear) : null;
+
   const unverifiedDocCerts = documents
     .filter((d) => d.docType === "certification" || d.docType === "insurance" || d.docType === "trade_license" || d.docType === "company_registration")
     .map((d) => `${d.title} (${d.docType}, unverified upload)`);
@@ -243,6 +304,13 @@ export function buildCompanyProfileContextFromBundle(
     verifiedLanguages: allLanguages,
     verifiedCapabilities,
     verifiedCertifications,
+    verifiedInsurance,
+    verifiedRegistrations,
+    foundedYear,
+    yearsActive,
+    isSme,
+    verifiedTurnoverUsd,
+    verifiedLiquidityRatio,
     unverifiedCredentials,
     verifiedReferences,
     verifiedReferencesCount: verifiedReferences.length,

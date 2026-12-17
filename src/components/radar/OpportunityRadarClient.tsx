@@ -1,23 +1,33 @@
 "use client";
 
 import {
-  Activity,
   AlertTriangle,
+  ArrowRight,
   Bookmark,
   BriefcaseBusiness,
+  Building2,
+  Calendar,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Coins,
+  Columns2,
   Compass,
   ExternalLink,
   FileText,
   Filter,
   Globe,
+  Layers,
+  List,
+  MapPin,
+  MoreHorizontal,
   RefreshCw,
   Search,
   Sparkles,
-  Zap,
+  Tag,
+  Target,
+  X,
 } from "lucide-react";
 import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
@@ -76,14 +86,61 @@ function formatDateShort(iso: string | null): string {
   return d.toISOString().slice(0, 10);
 }
 
+function formatDatePretty(iso: string | null): string {
+  if (!iso) return "Not stated";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 function getDeadlineCountdown(iso: string | null, isExpired: boolean): string | null {
   if (!iso) return null;
   if (isExpired) return "Expired";
   const diffDays = Math.ceil((Date.parse(iso) - Date.now()) / 86400_000);
   if (diffDays < 0) return "Expired";
   if (diffDays === 0) return "Due today";
-  if (diffDays === 1) return "1 day left";
-  return `${diffDays}d left`;
+  if (diffDays === 1) return "1 day";
+  return `${diffDays} days`;
+}
+
+function MatchRing({ score }: { score: number }) {
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  const r = 18;
+  const c = 2 * Math.PI * r;
+  const dashOffset = c * (1 - clamped / 100);
+  const strokeColor = clamped >= 65 ? "#2e6f40" : clamped >= 40 ? "#4f8a5e" : "#7ca886";
+  return (
+    <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <circle cx="23" cy="23" r={r} fill="none" stroke="#e6e7ea" strokeWidth="4" />
+      <circle
+        cx="23"
+        cy="23"
+        r={r}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth="4"
+        strokeLinecap="round"
+        strokeDasharray={c}
+        strokeDashoffset={dashOffset}
+        transform="rotate(-90 23 23)"
+      />
+      <text
+        x="23"
+        y="26"
+        textAnchor="middle"
+        fontSize="11"
+        fontWeight="600"
+        fill="#171717"
+      >
+        {clamped}%
+      </text>
+    </svg>
+  );
 }
 
 function formatContractValue(
@@ -171,6 +228,12 @@ export function OpportunityRadarClient({
   const [selectedId, setSelectedId] = useState<string | null>(
     initialFeed.items[0]?.opportunity.id ?? null
   );
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<
+    "overview" | "requirements" | "analysis" | "documents"
+  >("overview");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [renderNowMs] = useState(() => Date.now());
 
   const loadFeed = useCallback(
     async (opts?: {
@@ -589,127 +652,196 @@ export function OpportunityRadarClient({
   }
 
   const totalPages = Math.max(1, Math.ceil(feed.totalCount / feed.pageSize));
+  const strongMatchesCount = feed.items.filter(
+    (it) => it.match.relevanceScore >= 65 || it.match.relevanceTier === "high"
+  ).length;
+  const savedCount =
+    tab === "saved"
+      ? feed.totalCount
+      : feed.items.filter((it) => it.userState.isSaved).length;
+  const closingSoonCount =
+    tab === "closing_soon"
+      ? feed.totalCount
+      : feed.items.filter((it) => {
+          if (!it.opportunity.submissionDeadlineAt || it.opportunity.isExpired) return false;
+          const days = Math.ceil(
+            (Date.parse(it.opportunity.submissionDeadlineAt) - renderNowMs) / 86400_000
+          );
+          return days >= 0 && days <= 14;
+        }).length;
+  const connectedSourcesCount = feed.sources.filter(
+    (s) => s.lastStatus === "healthy" || s.totalSyncedCount > 0
+  ).length;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-      {/* Source Health + Cost Guardrail Strip */}
-      <div className="bb-panel">
-        <div
-          className="bb-progress-wrap"
-          style={{ borderBottom: showSourcesDrawer ? "1px solid var(--bb-border)" : "none" }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
-            <span className="bb-kicker-mono" style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
-              <Activity size={13} strokeWidth={1.8} />
-              RADAR SOURCES
-            </span>
-            {feed.sources.map((src) => (
-              <span
-                key={src.id}
-                className={
-                  src.lastStatus === "healthy"
-                    ? "bb-pill bb-pill-bid"
-                    : src.lastStatus === "error" || src.lastStatus === "degraded"
-                      ? "bb-pill bb-pill-ask"
-                      : "bb-pill bb-pill-demo"
-                }
-                title={src.lastError ?? src.licenseNote ?? src.name}
-              >
-                {getSourceShortLabel(src.id)} · {src.totalSyncedCount}
-              </span>
-            ))}
-            <span className="bb-pill bb-pill-sand" title="AI Cost Protection Active">
-              <Zap size={11} strokeWidth={2} style={{ marginRight: "0.25rem" }} />
-              On-demand AI · {feed.aiUsage.callsLast30Days} calls ({feed.aiUsage.cacheHitsLast30Days} cached)
-              {budgetStatus
-                ? ` · $${budgetStatus.dailySpendUsd.toFixed(4)} / $${budgetStatus.policy.dailyLimitUsd.toFixed(2)} daily`
-                : ""}
-            </span>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.95rem" }}>
+      {/* 4-Card KPI Strip */}
+      <div className="bs-kpi-grid">
+        <div className="bs-kpi-card">
+          <div className="bs-kpi-label">
+            <Layers size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Available tenders</span>
           </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="bb-btn"
-              onClick={() => setShowSourcesDrawer((v) => !v)}
-            >
-              Source matrix
-            </button>
-            <button
-              type="button"
-              className="bb-btn bb-btn-dark"
-              disabled={syncing}
-              onClick={() => void handleSyncSources()}
-            >
-              <RefreshCw
-                size={13}
-                strokeWidth={2}
-                className={syncing ? "animate-spin" : undefined}
-                aria-hidden="true"
-              />
-              {syncing ? "Syncing…" : "Sync live sources"}
-            </button>
+          <div className="bs-kpi-value-row">
+            <span className="bs-kpi-value">{feed.totalCount}</span>
           </div>
         </div>
 
-        {showSourcesDrawer && (
-          <div style={{ padding: "1rem 1.25rem", background: "#fff" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem", flexWrap: "wrap", gap: "0.5rem" }}>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: "0.92rem" }}>
-                  Procurement Data Source Feasibility & Adapter Health
-                </div>
-                <div style={{ fontSize: "0.8rem", color: "var(--bb-ink-muted)" }}>
-                  Verified API availability across 6 major official procurement portals. Zero key-bypass or fragile scraping.
-                </div>
-              </div>
-              <button
-                type="button"
-                className="bb-btn"
-                onClick={() => setShowSourcesDrawer(false)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="bb-table-wrap">
-              <table className="bb-table">
-                <thead>
-                  <tr>
-                    <th>Portal</th>
-                    <th>API Status</th>
-                    <th>Auth & Rate Limit</th>
-                    <th>V1 Radar Status</th>
-                    <th>Notes</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {feed.feasibilityCatalog.map((row) => (
-                    <tr key={row.id}>
-                      <td style={{ fontWeight: 600 }}>{row.name}</td>
-                      <td>{row.apiAvailable}</td>
-                      <td style={{ fontSize: "0.8rem", color: "var(--bb-ink-secondary)" }}>
-                        {row.authRequirement}
-                      </td>
-                      <td>
-                        <span
-                          className={
-                            row.selectedForV1 ? "bb-pill bb-pill-bid" : "bb-pill bb-pill-demo"
-                          }
-                        >
-                          {row.selectedForV1 ? "Active Adapter" : "Deferred / Not Used"}
-                        </span>
-                      </td>
-                      <td style={{ fontSize: "0.8rem", color: "var(--bb-ink-secondary)" }}>
-                        {row.rationale}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+        <div className="bs-kpi-card">
+          <div className="bs-kpi-label">
+            <Target size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Strong matches</span>
           </div>
-        )}
+          <div className="bs-kpi-value-row">
+            <span className="bs-kpi-value">{strongMatchesCount}</span>
+          </div>
+        </div>
+
+        <div className="bs-kpi-card">
+          <div className="bs-kpi-label">
+            <Bookmark size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Saved tenders</span>
+          </div>
+          <div className="bs-kpi-value-row">
+            <span className="bs-kpi-value">{savedCount}</span>
+          </div>
+        </div>
+
+        <div className="bs-kpi-card">
+          <div className="bs-kpi-label">
+            <Clock size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Closing soon</span>
+          </div>
+          <div className="bs-kpi-value-row">
+            <span className="bs-kpi-value">{closingSoonCount}</span>
+          </div>
+        </div>
       </div>
+
+      {/* Connected Sources Banner */}
+      <div className="bs-source-strip">
+        <div className="bs-source-strip-left">
+          <span className="bs-source-dot" aria-hidden="true" />
+          <span style={{ fontWeight: 500 }}>
+            {connectedSourcesCount} tender source{connectedSourcesCount === 1 ? "" : "s"} connected
+          </span>
+          <span style={{ color: "#4b5563", fontSize: "0.8rem" }}>
+            · {feed.aiUsage.callsLast30Days} AI runs ({feed.aiUsage.cacheHitsLast30Days} cached)
+            {budgetStatus
+              ? ` · $${budgetStatus.dailySpendUsd.toFixed(4)} / $${budgetStatus.policy.dailyLimitUsd.toFixed(2)} daily`
+              : ""}
+          </span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+          <button
+            type="button"
+            onClick={() => void handleSyncSources()}
+            disabled={syncing}
+            style={{
+              border: 0,
+              background: "transparent",
+              padding: 0,
+              fontSize: "0.82rem",
+              fontWeight: 500,
+              color: "#374151",
+              cursor: syncing ? "wait" : "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.3rem",
+            }}
+          >
+            <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
+            {syncing ? "Syncing…" : "Sync now"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSourcesDrawer((v) => !v)}
+            style={{
+              border: 0,
+              background: "transparent",
+              padding: 0,
+              fontSize: "0.82rem",
+              fontWeight: 600,
+              color: "#171717",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.3rem",
+            }}
+          >
+            Manage sources
+            <ArrowRight size={13} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {showSourcesDrawer && (
+        <div className="bs-table-shell" style={{ padding: "1rem 1.15rem" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: "0.75rem",
+              flexWrap: "wrap",
+              gap: "0.5rem",
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: "0.92rem" }}>
+                Procurement Data Source Feasibility & Adapter Health
+              </div>
+              <div style={{ fontSize: "0.8rem", color: "#6b7280" }}>
+                Verified API availability across 6 major official procurement portals.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="bs-btn-soft"
+              onClick={() => setShowSourcesDrawer(false)}
+            >
+              Close
+            </button>
+          </div>
+          <div className="bs-table-scroll">
+            <table className="bs-radar-table">
+              <thead>
+                <tr>
+                  <th>Portal</th>
+                  <th>API Status</th>
+                  <th>Auth & Rate Limit</th>
+                  <th>V1 Radar Status</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {feed.feasibilityCatalog.map((row) => (
+                  <tr key={row.id}>
+                    <td style={{ fontWeight: 600 }}>{row.name}</td>
+                    <td>{row.apiAvailable}</td>
+                    <td style={{ fontSize: "0.8rem", color: "#4b5563" }}>
+                      {row.authRequirement}
+                    </td>
+                    <td>
+                      <span
+                        className={
+                          row.selectedForV1 ? "bb-pill bb-pill-bid" : "bb-pill bb-pill-demo"
+                        }
+                      >
+                        {row.selectedForV1 ? "Active Adapter" : "Deferred"}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: "0.8rem", color: "#4b5563" }}>
+                      {row.rationale}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {!feed.profileConfigured && tab !== "analyzed" && (
         <div
@@ -720,12 +852,13 @@ export function OpportunityRadarClient({
             justifyContent: "space-between",
             gap: "0.75rem",
             flexWrap: "wrap",
+            borderRadius: "8px",
           }}
         >
           <span>
             Complete your Company Profile to personalize &ldquo;For you&rdquo; relevance matching, geographic eligibility, and win fit signals.
           </span>
-          <Link href="/company-profile?onboarding=1" className="bb-btn bb-btn-primary">
+          <Link href="/company-profile?onboarding=1" className="bs-btn-ink">
             Set up Company Profile
           </Link>
         </div>
@@ -738,54 +871,61 @@ export function OpportunityRadarClient({
       )}
       {statusMsg && <div className="bb-banner-ok">{statusMsg}</div>}
 
-      {/* Primary Discovery Navigation Tabs */}
-      <div className="bb-panel">
-        <div
-          className="bb-profile-tabs-bar"
-          role="tablist"
-          aria-label="Opportunity radar views"
-          style={{ padding: "0 1.25rem" }}
-        >
-          {FEED_TABS.map((t) => {
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-active={active}
-                className="bb-profile-tab-btn"
-                onClick={() => {
-                  setTab(t.id);
-                  setPage(1);
-                  void loadFeed({ tab: t.id, page: 1 });
-                }}
-              >
-                {t.label}
-                {t.id === "analyzed" ? ` (${analyzedBriefEntries.length})` : ""}
-                {active && <span className="bb-profile-tab-underline" />}
-              </button>
-            );
-          })}
-        </div>
+      {/* Underline Navigation Tabs */}
+      <div className="bs-tabs-bar" role="tablist" aria-label="Opportunity radar views">
+        {FEED_TABS.map((t) => {
+          const active = tab === t.id;
+          const badgeCount =
+            t.id === "all"
+              ? feed.totalCount
+              : t.id === "for_you"
+                ? strongMatchesCount
+                : t.id === "saved"
+                  ? savedCount
+                  : t.id === "closing_soon"
+                    ? closingSoonCount
+                    : t.id === "analyzed"
+                      ? analyzedBriefEntries.length
+                      : null;
 
-        {tab === "analyzed" ? (
-          analyzedBriefEntries.length === 0 ? (
-            <EmptyState
-              icon={<Compass size={16} strokeWidth={1.75} />}
-              title="No deep brief analyses saved yet"
-              description="Analyze a brief manually or click 'Analyze opportunity' on any discovered tender to store its deep qualification audit."
-              actionLabel="Open Analyzer"
-              actionHref="/analyzer?add=1"
-            />
-          ) : (
-            <OpportunitiesTable entries={analyzedBriefEntries} />
-          )
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-active={active}
+              className="bs-tab-btn"
+              onClick={() => {
+                setTab(t.id);
+                setPage(1);
+                void loadFeed({ tab: t.id, page: 1 });
+              }}
+            >
+              <span>{t.id === "for_you" ? "Recommended" : t.label}</span>
+              {badgeCount !== null && <span className="bs-count-pill">{badgeCount}</span>}
+            </button>
+          );
+        })}
+      </div>
+
+      {tab === "analyzed" ? (
+        analyzedBriefEntries.length === 0 ? (
+          <EmptyState
+            icon={<Compass size={16} strokeWidth={1.75} />}
+            title="No deep brief analyses saved yet"
+            description="Analyze a brief manually or click 'Analyze opportunity' on any discovered tender to store its deep qualification audit."
+            actionLabel="Open Analyzer"
+            actionHref="/analyzer?add=1"
+          />
         ) : (
-          <>
-            {/* Search, Sort & Filter Toolbar */}
-            <div className="bb-table-toolbar">
+          <OpportunitiesTable entries={analyzedBriefEntries} />
+        )
+      ) : (
+        <>
+          {/* Search, Filters, Sort & View Controls */}
+          <div className="bs-controls-row">
+            <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", flex: "1 1 320px", flexWrap: "wrap" }}>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -793,1027 +933,992 @@ export function OpportunityRadarClient({
                   setSearchQuery(searchInput);
                   void loadFeed({ search: searchInput, page: 1 });
                 }}
-                style={{ display: "flex", alignItems: "center", gap: "0.5rem", flex: "1 1 280px" }}
+                className="bs-search-box"
               >
-                <label className="bb-search-inline" style={{ width: "100%", maxWidth: "380px" }}>
-                  <Search
-                    size={13}
-                    strokeWidth={1.75}
-                    style={{ color: "var(--bb-ink-muted)" }}
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="radar-search-input"
-                    type="text"
-                    placeholder="Search tender titles, buyers, or technical keywords…"
-                    value={searchInput}
-                    onChange={(e) => {
-                      setSearchInput(e.target.value);
-                      if (!e.target.value.trim() && searchQuery) {
-                        setSearchQuery("");
-                        setPage(1);
-                        void loadFeed({ search: "", page: 1 });
-                      }
-                    }}
-                  />
-                </label>
-                <button type="submit" className="bb-btn">
-                  Search
-                </button>
+                <Search size={14} strokeWidth={1.75} color="#9ca3af" aria-hidden="true" />
+                <input
+                  id="radar-search-input"
+                  type="text"
+                  placeholder="Search opportunities, buyers, or keywords..."
+                  value={searchInput}
+                  onChange={(e) => {
+                    setSearchInput(e.target.value);
+                    if (!e.target.value.trim() && searchQuery) {
+                      setSearchQuery("");
+                      setPage(1);
+                      void loadFeed({ search: "", page: 1 });
+                    }
+                  }}
+                />
               </form>
 
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.82rem" }}>
-                  <span style={{ color: "var(--bb-ink-muted)" }}>Sort</span>
-                  <select
-                    aria-label="Sort opportunities"
-                    value={sortBy}
-                    onChange={(e) => {
-                      const nextSort = e.target.value as OpportunitySortOption;
-                      setSortBy(nextSort);
-                      setPage(1);
-                      void loadFeed({ sort: nextSort, page: 1 });
-                    }}
-                    className="bb-input"
-                    style={{ width: "auto", padding: "0.35rem 0.6rem", fontSize: "0.82rem" }}
-                  >
-                    <option value="best_match">Best match</option>
-                    <option value="closing_soonest">Closing soonest</option>
-                    <option value="newest">Recently published</option>
-                    <option value="highest_value">Highest contract value</option>
-                  </select>
-                </label>
+              <button
+                type="button"
+                className="bs-btn-soft"
+                aria-expanded={showFilters}
+                onClick={() => setShowFilters((v) => !v)}
+              >
+                <Filter size={13} strokeWidth={1.75} aria-hidden="true" />
+                Filters
+              </button>
 
-                <button
-                  type="button"
-                  className="bb-btn"
-                  aria-expanded={showFilters}
-                  onClick={() => setShowFilters((v) => !v)}
-                >
-                  <Filter size={13} strokeWidth={1.75} aria-hidden="true" />
-                  Filters
-                </button>
-              </div>
+              <select
+                aria-label="Sort opportunities"
+                value={sortBy}
+                onChange={(e) => {
+                  const nextSort = e.target.value as OpportunitySortOption;
+                  setSortBy(nextSort);
+                  setPage(1);
+                  void loadFeed({ sort: nextSort, page: 1 });
+                }}
+                className="bs-btn-soft"
+              >
+                <option value="best_match">Best match</option>
+                <option value="closing_soonest">Closing soonest</option>
+                <option value="newest">Recently published</option>
+                <option value="highest_value">Highest contract value</option>
+              </select>
             </div>
 
-            {showFilters && (
-              <div className="bb-radar-filters-grid">
-                <div>
-                  <label className="bb-kicker-mono" htmlFor="radar-filter-source">
-                    Source
-                  </label>
-                  <select
-                    id="radar-filter-source"
-                    className="bb-input"
-                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
-                    value={sourceFilter}
-                    onChange={(e) => {
-                      const nextSrc = e.target.value as RadarSourceId | "all";
-                      setSourceFilter(nextSrc);
-                      setPage(1);
-                      void loadFeed({ sourceId: nextSrc, page: 1 });
-                    }}
-                  >
-                    <option value="all">All active sources</option>
-                    <option value="world_bank">World Bank</option>
-                    <option value="uk_contracts_finder">UK Contracts Finder</option>
-                  </select>
-                </div>
+            <div style={{ display: "inline-flex", border: "1px solid #e6e7ea", borderRadius: "8px", overflow: "hidden" }}>
+              <button
+                type="button"
+                aria-label="List view"
+                onClick={() => setInspectorOpen(false)}
+                style={{
+                  border: 0,
+                  padding: "0.42rem 0.6rem",
+                  background: !inspectorOpen ? "#f3f4f6" : "#ffffff",
+                  color: !inspectorOpen ? "#171717" : "#6b7280",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                }}
+              >
+                <List size={15} strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                aria-label="Split inspector view"
+                onClick={() => setInspectorOpen(true)}
+                style={{
+                  border: 0,
+                  borderLeft: "1px solid #e6e7ea",
+                  padding: "0.42rem 0.6rem",
+                  background: inspectorOpen ? "#f3f4f6" : "#ffffff",
+                  color: inspectorOpen ? "#171717" : "#6b7280",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                }}
+              >
+                <Columns2 size={15} strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
 
-                <div>
-                  <label className="bb-kicker-mono" htmlFor="radar-filter-elig">
-                    Eligibility
-                  </label>
-                  <select
-                    id="radar-filter-elig"
-                    className="bb-input"
-                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
-                    value={eligibilityFilter}
-                    onChange={(e) => {
-                      const nextElig = e.target.value as EligibilityMatchStatus | "all";
-                      setEligibilityFilter(nextElig);
-                      setPage(1);
-                      void loadFeed({ eligibility: nextElig, page: 1 });
-                    }}
-                  >
-                    <option value="all">All eligibility states</option>
-                    <option value="likely_eligible">Likely eligible</option>
-                    <option value="needs_verification">Verify eligibility</option>
-                    <option value="likely_ineligible">Likely ineligible</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="bb-kicker-mono" htmlFor="radar-filter-country">
-                    Country
-                  </label>
-                  <select
-                    id="radar-filter-country"
-                    className="bb-input"
-                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
-                    value={countryFilter}
-                    onChange={(e) => {
-                      const nextCountry = e.target.value;
-                      setCountryFilter(nextCountry);
-                      setPage(1);
-                      void loadFeed({ country: nextCountry, page: 1 });
-                    }}
-                  >
-                    <option value="">All countries</option>
-                    {feed.facets.countries.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="bb-kicker-mono" htmlFor="radar-filter-taxonomy">
-                    Service Taxonomy
-                  </label>
-                  <select
-                    id="radar-filter-taxonomy"
-                    className="bb-input"
-                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
-                    value={taxonomyFilter}
-                    onChange={(e) => {
-                      const nextSvc = e.target.value as NormalizedServiceCategory | "";
-                      setTaxonomyFilter(nextSvc);
-                      setPage(1);
-                      void loadFeed({ service: nextSvc, page: 1 });
-                    }}
-                  >
-                    <option value="">All service categories</option>
-                    {NORMALIZED_SERVICE_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="bb-kicker-mono" htmlFor="radar-filter-score">
-                    Minimum Relevance
-                  </label>
-                  <select
-                    id="radar-filter-score"
-                    className="bb-input"
-                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
-                    value={String(minScore)}
-                    onChange={(e) => {
-                      const nextScore = Number(e.target.value);
-                      setMinScore(nextScore);
-                      setPage(1);
-                      void loadFeed({ minScore: nextScore, page: 1 });
-                    }}
-                  >
-                    <option value="0">Any score</option>
-                    <option value="40">40+ (Moderate fit)</option>
-                    <option value="65">65+ (High fit)</option>
-                  </select>
-                </div>
-
-                <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: "0.35rem" }}>
-                  <label className="bb-checkbox-row" style={{ fontSize: "0.8rem" }}>
-                    <input
-                      type="checkbox"
-                      checked={internationalOnly}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setInternationalOnly(checked);
-                        setPage(1);
-                        void loadFeed({ internationalOnly: checked, page: 1 });
-                      }}
-                    />
-                    <span>International eligible only</span>
-                  </label>
-                  <label className="bb-checkbox-row" style={{ fontSize: "0.8rem" }}>
-                    <input
-                      type="checkbox"
-                      checked={excludeExpired}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setExcludeExpired(checked);
-                        setPage(1);
-                        void loadFeed({ excludeExpired: checked, page: 1 });
-                      }}
-                    />
-                    <span>Hide expired notices</span>
-                  </label>
-                </div>
+          {showFilters && (
+            <div className="bb-radar-filters-grid" style={{ border: "1px solid #e6e7ea", borderRadius: "10px" }}>
+              <div>
+                <label className="bb-kicker-mono" htmlFor="radar-filter-source">
+                  Source
+                </label>
+                <select
+                  id="radar-filter-source"
+                  className="bb-input"
+                  style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                  value={sourceFilter}
+                  onChange={(e) => {
+                    const nextSrc = e.target.value as RadarSourceId | "all";
+                    setSourceFilter(nextSrc);
+                    setPage(1);
+                    void loadFeed({ sourceId: nextSrc, page: 1 });
+                  }}
+                >
+                  <option value="all">All active sources</option>
+                  <option value="world_bank">World Bank</option>
+                  <option value="uk_contracts_finder">UK Contracts Finder</option>
+                </select>
               </div>
-            )}
 
-            {/* Split Master-Detail Feed */}
-            {loading && feed.items.length === 0 ? (
-              <div style={{ padding: "3rem", textAlign: "center", color: "var(--bb-ink-muted)" }}>
-                Loading matched procurement opportunities…
+              <div>
+                <label className="bb-kicker-mono" htmlFor="radar-filter-elig">
+                  Eligibility
+                </label>
+                <select
+                  id="radar-filter-elig"
+                  className="bb-input"
+                  style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                  value={eligibilityFilter}
+                  onChange={(e) => {
+                    const nextElig = e.target.value as EligibilityMatchStatus | "all";
+                    setEligibilityFilter(nextElig);
+                    setPage(1);
+                    void loadFeed({ eligibility: nextElig, page: 1 });
+                  }}
+                >
+                  <option value="all">All eligibility states</option>
+                  <option value="likely_eligible">Likely eligible</option>
+                  <option value="needs_verification">Verify eligibility</option>
+                  <option value="likely_ineligible">Likely ineligible</option>
+                </select>
               </div>
-            ) : errorMsg && feed.items.length === 0 ? (
-              <div style={{ padding: "1.5rem" }}>
-                <ErrorState
-                  title="Could not load Opportunity Radar"
-                  message={errorMsg}
-                />
-              </div>
-            ) : feed.items.length === 0 ? (
-              <div style={{ padding: "1.5rem" }}>
-                <EmptyState
-                  icon={<Compass size={16} strokeWidth={1.75} />}
-                  title={
-                    tab === "saved"
-                      ? "No saved opportunities yet"
-                      : "No opportunities match your filters"
-                  }
-                  description={
-                    tab === "saved"
-                      ? "Bookmark opportunities from For you or All opportunities to keep track of them here."
-                      : "Try clearing filters or sync the latest notices from World Bank and UK Contracts Finder."
-                  }
-                />
-                {tab !== "saved" && (
-                  <div style={{ padding: "0 1.25rem 1.25rem" }}>
-                    <button
-                      type="button"
-                      className="bb-btn bb-btn-dark"
-                      disabled={syncing}
-                      onClick={() => void handleSyncSources()}
-                    >
-                      {syncing ? "Syncing…" : "Sync live sources"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div style={{ padding: "1.25rem" }}>
-                <div className="bb-radar-split">
-                  {/* Left: Discovery Feed List */}
-                  <div className="bb-panel bb-radar-list">
-                    <div
-                      style={{
-                        padding: "0.65rem 1.2rem",
-                        borderBottom: "1px solid var(--bb-border)",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        fontSize: "0.78rem",
-                        color: "var(--bb-ink-muted)",
-                      }}
-                    >
-                      <span>
-                        Showing {feed.items.length} of {feed.totalCount} notices
-                        {feed.companyName ? ` · matched for ${feed.companyName}` : ""}
-                      </span>
-                      {loading && <span>Refreshing…</span>}
-                    </div>
 
-                    {feed.items.map((item) => {
-                      const opp = item.opportunity;
-                      const match = item.match;
-                      const selected = selectedItem?.opportunity.id === opp.id;
-                      const countdown = getDeadlineCountdown(
-                        opp.submissionDeadlineAt,
-                        opp.isExpired
-                      );
-                      const eligBadge = getEligibilityBadge(match.eligibilityStatus);
-                      const winBadge = getWinBandBadge(match.winProbabilityBand);
+              <div>
+                <label className="bb-kicker-mono" htmlFor="radar-filter-country">
+                  Country
+                </label>
+                <select
+                  id="radar-filter-country"
+                  className="bb-input"
+                  style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                  value={countryFilter}
+                  onChange={(e) => {
+                    const nextCountry = e.target.value;
+                    setCountryFilter(nextCountry);
+                    setPage(1);
+                    void loadFeed({ country: nextCountry, page: 1 });
+                  }}
+                >
+                  <option value="">All countries</option>
+                  {feed.facets.countries.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                      return (
-                        <div
-                          key={opp.id}
-                          role="button"
-                          tabIndex={0}
-                          className="bb-radar-row"
-                          data-selected={selected}
-                          onClick={() => setSelectedId(opp.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              setSelectedId(opp.id);
+              <div>
+                <label className="bb-kicker-mono" htmlFor="radar-filter-taxonomy">
+                  Service Taxonomy
+                </label>
+                <select
+                  id="radar-filter-taxonomy"
+                  className="bb-input"
+                  style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                  value={taxonomyFilter}
+                  onChange={(e) => {
+                    const nextSvc = e.target.value as NormalizedServiceCategory | "";
+                    setTaxonomyFilter(nextSvc);
+                    setPage(1);
+                    void loadFeed({ service: nextSvc, page: 1 });
+                  }}
+                >
+                  <option value="">All service categories</option>
+                  {NORMALIZED_SERVICE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="bb-kicker-mono" htmlFor="radar-filter-score">
+                  Minimum Relevance
+                </label>
+                <select
+                  id="radar-filter-score"
+                  className="bb-input"
+                  style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                  value={String(minScore)}
+                  onChange={(e) => {
+                    const nextScore = Number(e.target.value);
+                    setMinScore(nextScore);
+                    setPage(1);
+                    void loadFeed({ minScore: nextScore, page: 1 });
+                  }}
+                >
+                  <option value="0">Any score</option>
+                  <option value="40">40+ (Moderate fit)</option>
+                  <option value="65">65+ (High fit)</option>
+                </select>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: "0.35rem" }}>
+                <label className="bb-checkbox-row" style={{ fontSize: "0.8rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={internationalOnly}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setInternationalOnly(checked);
+                      setPage(1);
+                      void loadFeed({ internationalOnly: checked, page: 1 });
+                    }}
+                  />
+                  <span>International eligible only</span>
+                </label>
+                <label className="bb-checkbox-row" style={{ fontSize: "0.8rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={excludeExpired}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setExcludeExpired(checked);
+                      setPage(1);
+                      void loadFeed({ excludeExpired: checked, page: 1 });
+                    }}
+                  />
+                  <span>Hide expired notices</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Main Workbench: Table + Right Inspector */}
+          {loading && feed.items.length === 0 ? (
+            <div style={{ padding: "3rem", textAlign: "center", color: "#6b7280" }}>
+              Loading matched procurement opportunities…
+            </div>
+          ) : errorMsg && feed.items.length === 0 ? (
+            <ErrorState title="Could not load Opportunity Radar" message={errorMsg} />
+          ) : feed.items.length === 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+              <EmptyState
+                icon={<Compass size={16} strokeWidth={1.75} />}
+                title={
+                  tab === "saved"
+                    ? "No saved opportunities yet"
+                    : "No opportunities match your filters"
+                }
+                description={
+                  tab === "saved"
+                    ? "Bookmark opportunities to keep track of them here."
+                    : "Try clearing filters or sync the latest notices from World Bank and UK Contracts Finder."
+                }
+              />
+              {tab !== "saved" && (
+                <div>
+                  <button
+                    type="button"
+                    className="bs-btn-ink"
+                    disabled={syncing}
+                    onClick={() => void handleSyncSources()}
+                  >
+                    {syncing ? "Syncing…" : "Sync live sources"}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              className="bs-workbench"
+              data-inspector={inspectorOpen && selectedItem ? "open" : "closed"}
+            >
+              {/* Left: Clean Data Table */}
+              <div className="bs-table-shell">
+                <div className="bs-table-scroll">
+                  <table className="bs-radar-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: "36px" }}>
+                          <input
+                            type="checkbox"
+                            aria-label="Select all visible opportunities"
+                            checked={
+                              feed.items.length > 0 &&
+                              feed.items.every((it) => selectedIds.has(it.opportunity.id))
                             }
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "flex-start",
-                              gap: "0.5rem",
-                              marginBottom: "0.35rem",
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedIds(
+                                  new Set(feed.items.map((it) => it.opportunity.id))
+                                );
+                              } else {
+                                setSelectedIds(new Set());
+                              }
+                            }}
+                          />
+                        </th>
+                        <th>Opportunity</th>
+                        <th>Source</th>
+                        <th>Value</th>
+                        <th>Deadline</th>
+                        <th>Match ↑</th>
+                        <th style={{ width: "68px" }} />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {feed.items.map((item) => {
+                        const opp = item.opportunity;
+                        const match = item.match;
+                        const selected = selectedItem?.opportunity.id === opp.id;
+                        const countdown = getDeadlineCountdown(
+                          opp.submissionDeadlineAt,
+                          opp.isExpired
+                        );
+                        const matchTier =
+                          match.relevanceScore >= 65
+                            ? "high"
+                            : match.relevanceScore >= 40
+                              ? "mid"
+                              : "low";
+                        const valText = formatContractValue(
+                          opp.contractValueMin,
+                          opp.contractValueMax,
+                          opp.contractCurrency
+                        );
+
+                        return (
+                          <tr
+                            key={opp.id}
+                            className="bs-radar-tr"
+                            data-selected={selected}
+                            onClick={() => {
+                              setSelectedId(opp.id);
+                              setInspectorOpen(true);
                             }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                              <span className="bb-pill bb-pill-demo">
+                            <td onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${opp.title}`}
+                                checked={selectedIds.has(opp.id)}
+                                onChange={(e) => {
+                                  setSelectedIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (e.target.checked) next.add(opp.id);
+                                    else next.delete(opp.id);
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </td>
+                            <td>
+                              <div
+                                style={{
+                                  fontWeight: 600,
+                                  color: "#171717",
+                                  lineHeight: 1.35,
+                                  marginBottom: "0.18rem",
+                                }}
+                              >
+                                {opp.title}
+                              </div>
+                              <div style={{ fontSize: "0.78rem", color: "#6b7280" }}>
+                                {opp.buyerOrganization ?? "Buyer not stated"}
+                              </div>
+                            </td>
+                            <td>
+                              <span className="bs-source-badge">
                                 {getSourceShortLabel(opp.sourceId)}
                               </span>
-                              {opp.normalizedServiceCategory && (
-                                <span className="bb-pill bb-pill-sand">
-                                  {opp.normalizedServiceCategory}
-                                </span>
-                              )}
-                              {opp.country && (
-                                <span style={{ fontSize: "0.76rem", color: "var(--bb-ink-muted)" }}>
-                                  {opp.country}
-                                </span>
-                              )}
-                              {countdown && (
-                                <span
-                                  className={
-                                    opp.isExpired
-                                      ? "bb-pill bb-pill-skip"
-                                      : "bb-pill bb-pill-flame"
-                                  }
-                                >
-                                  {countdown}
-                                </span>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              aria-label={
-                                item.userState.isSaved
-                                  ? "Remove from saved"
-                                  : "Save opportunity"
-                              }
-                              className="bb-btn"
-                              style={{ padding: "0.25rem 0.45rem" }}
-                              disabled={actionBusyId === opp.id}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleToggleSave(item);
+                              <div
+                                style={{
+                                  fontSize: "0.74rem",
+                                  color: "#6b7280",
+                                  marginTop: "0.2rem",
+                                }}
+                              >
+                                {opp.country ?? "Global"}
+                              </div>
+                            </td>
+                            <td
+                              style={{
+                                fontVariantNumeric: "tabular-nums",
+                                fontWeight: 500,
+                                color: valText === "Not stated" ? "#9ca3af" : "#171717",
+                                whiteSpace: "nowrap",
                               }}
                             >
-                              <Bookmark
-                                size={13}
-                                strokeWidth={1.85}
-                                fill={item.userState.isSaved ? "#FF5833" : "none"}
-                                color={item.userState.isSaved ? "#FF5833" : "currentColor"}
-                              />
-                            </button>
-                          </div>
-
-                          <div
-                            style={{
-                              fontWeight: 600,
-                              fontSize: "0.94rem",
-                              color: "var(--bs-ink)",
-                              lineHeight: 1.35,
-                              marginBottom: "0.25rem",
-                            }}
-                          >
-                            {opp.title}
-                          </div>
-
-                          <div
-                            style={{
-                              fontSize: "0.8rem",
-                              color: "var(--bb-ink-secondary)",
-                              marginBottom: "0.55rem",
-                            }}
-                          >
-                            {opp.buyerOrganization ?? "Buyer not stated"} ·{" "}
-                            {formatContractValue(
-                              opp.contractValueMin,
-                              opp.contractValueMax,
-                              opp.contractCurrency
-                            )}
-                          </div>
-
-                          <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                            <span
-                              className={
-                                match.relevanceTier === "high"
-                                  ? "bb-pill bb-pill-flame"
-                                  : "bb-pill bb-pill-sand"
-                              }
-                            >
-                              Relevance {match.relevanceScore}/100
-                            </span>
-                            <span className={eligBadge.className}>
-                              {eligBadge.label}
-                            </span>
-                            <span className={winBadge.className}>
-                              {winBadge.label}
-                            </span>
-                            {item.userState.linkedDecision && (
-                              <span
-                                className={
-                                  item.userState.linkedDecision === "Bid"
-                                    ? "bb-pill bb-pill-bid"
-                                    : item.userState.linkedDecision === "Ask"
-                                      ? "bb-pill bb-pill-ask"
-                                      : "bb-pill bb-pill-skip"
-                                }
+                              {valText === "Not stated" ? "—" : valText}
+                            </td>
+                            <td style={{ whiteSpace: "nowrap" }}>
+                              <div
+                                style={{
+                                  fontWeight: 500,
+                                  color: opp.isExpired ? "#b91c1c" : "#171717",
+                                }}
                               >
-                                AI: {item.userState.linkedDecision}
+                                {countdown ?? "—"}
+                              </div>
+                              <div style={{ fontSize: "0.74rem", color: "#6b7280" }}>
+                                {formatDatePretty(opp.submissionDeadlineAt)}
+                              </div>
+                            </td>
+                            <td>
+                              <span className="bs-match-pill" data-tier={matchTier}>
+                                {Math.round(match.relevanceScore)}%
                               </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                            </td>
+                            <td onClick={(e) => e.stopPropagation()}>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: "0.25rem" }}>
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    item.userState.isSaved
+                                      ? "Remove from saved"
+                                      : "Save opportunity"
+                                  }
+                                  disabled={actionBusyId === opp.id}
+                                  onClick={() => void handleToggleSave(item)}
+                                  style={{
+                                    border: 0,
+                                    background: "transparent",
+                                    padding: "0.25rem",
+                                    cursor: "pointer",
+                                    color: item.userState.isSaved ? "#2e6f40" : "#6b7280",
+                                  }}
+                                >
+                                  <Bookmark
+                                    size={15}
+                                    strokeWidth={1.75}
+                                    fill={item.userState.isSaved ? "#2e6f40" : "none"}
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Inspect opportunity"
+                                  onClick={() => {
+                                    setSelectedId(opp.id);
+                                    setInspectorOpen(true);
+                                  }}
+                                  style={{
+                                    border: 0,
+                                    background: "transparent",
+                                    padding: "0.25rem",
+                                    cursor: "pointer",
+                                    color: "#6b7280",
+                                  }}
+                                >
+                                  <MoreHorizontal size={15} strokeWidth={1.75} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
-                    {/* Pagination Footer */}
-                    <div
-                      style={{
-                        padding: "0.75rem 1.2rem",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "0.5rem",
-                        background: "#fafafa",
+                {/* Pagination Footer */}
+                <div
+                  style={{
+                    padding: "0.7rem 1rem",
+                    borderTop: "1px solid #e6e7ea",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                    background: "#fafafa",
+                  }}
+                >
+                  <span style={{ fontSize: "0.78rem", color: "#6b7280" }}>
+                    Page {feed.page} of {totalPages}
+                    {loading ? " · Refreshing…" : ""}
+                  </span>
+                  <div style={{ display: "flex", gap: "0.4rem" }}>
+                    <button
+                      type="button"
+                      className="bs-btn-soft"
+                      disabled={feed.page <= 1 || loading}
+                      onClick={() => {
+                        const prev = Math.max(1, page - 1);
+                        setPage(prev);
+                        void loadFeed({ page: prev });
                       }}
                     >
-                      <span style={{ fontSize: "0.8rem", color: "var(--bb-ink-muted)" }}>
-                        Page {feed.page} of {totalPages}
-                      </span>
-                      <div style={{ display: "flex", gap: "0.4rem" }}>
-                        <button
-                          type="button"
-                          className="bb-btn"
-                          disabled={feed.page <= 1 || loading}
-                          onClick={() => {
-                            const prev = Math.max(1, page - 1);
-                            setPage(prev);
-                            void loadFeed({ page: prev });
-                          }}
-                        >
-                          <ChevronLeft size={14} />
-                          Previous
-                        </button>
-                        <button
-                          type="button"
-                          className="bb-btn"
-                          disabled={feed.page >= totalPages || loading}
-                          onClick={() => {
-                            const next = Math.min(totalPages, page + 1);
-                            setPage(next);
-                            void loadFeed({ page: next });
-                          }}
-                        >
-                          Next
-                          <ChevronRight size={14} />
-                        </button>
-                      </div>
-                    </div>
+                      <ChevronLeft size={14} />
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      className="bs-btn-soft"
+                      disabled={feed.page >= totalPages || loading}
+                      onClick={() => {
+                        const next = Math.min(totalPages, page + 1);
+                        setPage(next);
+                        void loadFeed({ page: next });
+                      }}
+                    >
+                      Next
+                      <ChevronRight size={14} />
+                    </button>
                   </div>
+                </div>
+              </div>
 
-                  {/* Right: Opportunity Detail & Actions Panel */}
-                  {selectedItem && (
-                    <div className="bb-panel bb-radar-detail" style={{ padding: "1.25rem" }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "flex-start",
-                          gap: "0.75rem",
-                          flexWrap: "wrap",
-                          marginBottom: "0.75rem",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                          <span className="bb-pill bb-pill-demo">
-                            {getSourceShortLabel(selectedItem.opportunity.sourceId)}
-                          </span>
-                          {selectedItem.opportunity.externalReference && (
-                            <span className="bb-mono" style={{ fontSize: "0.76rem", color: "var(--bb-ink-muted)" }}>
-                              {selectedItem.opportunity.externalReference}
-                            </span>
-                          )}
-                        </div>
+              {/* Right: Clean Opportunity Inspector Drawer */}
+              {inspectorOpen && selectedItem && (
+                <aside className="bs-inspector" aria-label="Opportunity inspector">
+                  <div className="bs-inspector-body">
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "0.5rem",
+                        marginBottom: "0.85rem",
+                      }}
+                    >
+                      <span className="bs-source-badge">
+                        {getSourceShortLabel(selectedItem.opportunity.sourceId)}
+                      </span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                        <button
+                          type="button"
+                          aria-label={
+                            selectedItem.userState.isSaved
+                              ? "Remove from saved"
+                              : "Save opportunity"
+                          }
+                          disabled={actionBusyId === selectedItem.opportunity.id}
+                          onClick={() => void handleToggleSave(selectedItem)}
+                          style={{
+                            border: 0,
+                            background: "transparent",
+                            padding: "0.25rem",
+                            cursor: "pointer",
+                            color: selectedItem.userState.isSaved ? "#2e6f40" : "#6b7280",
+                          }}
+                        >
+                          <Bookmark
+                            size={15}
+                            strokeWidth={1.75}
+                            fill={selectedItem.userState.isSaved ? "#2e6f40" : "none"}
+                          />
+                        </button>
                         <a
                           href={selectedItem.opportunity.noticeUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="bb-btn"
-                          style={{ fontSize: "0.8rem" }}
+                          aria-label="Open original notice"
+                          style={{ color: "#6b7280", padding: "0.25rem", display: "inline-flex" }}
                         >
-                          Original notice
-                          <ExternalLink size={12} aria-hidden="true" />
+                          <ExternalLink size={15} strokeWidth={1.75} />
                         </a>
-                      </div>
-
-                      <h2
-                        style={{
-                          fontSize: "1.12rem",
-                          fontWeight: 700,
-                          color: "var(--bs-ink)",
-                          lineHeight: 1.35,
-                          marginBottom: "0.35rem",
-                        }}
-                      >
-                        {selectedItem.opportunity.title}
-                      </h2>
-
-                      <p
-                        style={{
-                          fontSize: "0.85rem",
-                          color: "var(--bb-ink-secondary)",
-                          marginBottom: "1rem",
-                        }}
-                      >
-                        {selectedItem.opportunity.buyerOrganization ?? "Buyer not stated"}
-                      </p>
-
-                      {/* Primary Action Bar */}
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: "0.5rem",
-                          flexWrap: "wrap",
-                          marginBottom: "1.1rem",
-                        }}
-                      >
                         <button
                           type="button"
-                          className="bb-btn bb-btn-primary"
-                          disabled={analyzingId === selectedItem.opportunity.id}
-                          onClick={() => void handleAnalyzeOpportunity(selectedItem)}
+                          aria-label="Close inspector"
+                          onClick={() => setInspectorOpen(false)}
+                          style={{
+                            border: 0,
+                            background: "transparent",
+                            padding: "0.25rem",
+                            cursor: "pointer",
+                            color: "#6b7280",
+                          }}
                         >
-                          <Sparkles size={13} strokeWidth={1.85} aria-hidden="true" />
-                          {analyzingId === selectedItem.opportunity.id
-                            ? "Analyzing…"
-                            : selectedItem.userState.linkedBriefId
-                              ? "Open / refresh cached analysis"
-                              : "Analyze opportunity"}
-                        </button>
-
-                        {selectedItem.userState.linkedBriefId && (
-                          <Link
-                            href={`/analyzer?brief=${encodeURIComponent(
-                              selectedItem.userState.linkedBriefId
-                            )}`}
-                            className="bb-btn bb-btn-dark"
-                          >
-                            View qualification verdict
-                          </Link>
-                        )}
-
-                        <button
-                          type="button"
-                          className="bb-btn"
-                          disabled={actionBusyId === selectedItem.opportunity.id}
-                          onClick={() => void handleAddToBidWorkspace(selectedItem)}
-                        >
-                          <BriefcaseBusiness size={13} strokeWidth={1.8} aria-hidden="true" />
-                          {selectedItem.userState.bidWorkspaceStatus
-                            ? "In Bid Workspace"
-                            : "Add to Bid Workspace"}
-                        </button>
-
-                        <button
-                          type="button"
-                          className="bb-btn bb-btn-dark"
-                          disabled={workflowBusy}
-                          onClick={() => void handleRunDeepWorkflow(selectedItem)}
-                        >
-                          <FileText size={13} strokeWidth={1.85} aria-hidden="true" />
-                          {workflowBusy
-                            ? "Starting workflow…"
-                            : workflowJob?.stage === "completed"
-                              ? "Open / recheck deep dossier"
-                              : "Run deep dossier workflow"}
-                        </button>
-
-                        {workflowJob &&
-                          workflowJob.stage !== "completed" &&
-                          workflowJob.stage !== "failed" &&
-                          !workflowJob.cancelRequested && (
-                            <button
-                              type="button"
-                              className="bb-btn"
-                              disabled={workflowBusy}
-                              onClick={() => void handleCancelWorkflow(workflowJob.id)}
-                            >
-                              Cancel workflow
-                            </button>
-                          )}
-
-                        <button
-                          type="button"
-                          className="bb-btn"
-                          disabled={actionBusyId === selectedItem.opportunity.id}
-                          onClick={() => void handleToggleSave(selectedItem)}
-                        >
-                          <Bookmark
-                            size={13}
-                            strokeWidth={1.8}
-                            fill={selectedItem.userState.isSaved ? "#FF5833" : "none"}
-                            color={selectedItem.userState.isSaved ? "#FF5833" : "currentColor"}
-                          />
-                          {selectedItem.userState.isSaved ? "Saved" : "Save"}
+                          <X size={16} strokeWidth={1.75} />
                         </button>
                       </div>
+                    </div>
 
-                      {/* Structured Notice Metadata */}
-                      <div className="bb-radar-meta-grid" style={{ marginBottom: "1rem" }}>
+                    <h2
+                      style={{
+                        margin: 0,
+                        fontSize: "1.08rem",
+                        fontWeight: 600,
+                        color: "#171717",
+                        lineHeight: 1.35,
+                      }}
+                    >
+                      {selectedItem.opportunity.title}
+                    </h2>
+                    <div
+                      style={{
+                        fontSize: "0.82rem",
+                        color: "#6b7280",
+                        marginTop: "0.25rem",
+                      }}
+                    >
+                      {selectedItem.opportunity.buyerOrganization ?? "Buyer not stated"}
+                    </div>
+
+                    {/* Value + Deadline 2-column Strip */}
+                    <div className="bs-inspector-metrics">
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: "0.55rem" }}>
+                        <Coins size={16} strokeWidth={1.65} color="#6b7280" style={{ marginTop: "2px" }} />
                         <div>
-                          <div className="bb-kicker-mono">DEADLINE & TIMEZONE</div>
-                          <div style={{ fontSize: "0.84rem", fontWeight: 600, marginTop: "0.2rem" }}>
-                            {selectedItem.opportunity.deadlineDisplay ??
-                              formatDateShort(selectedItem.opportunity.submissionDeadlineAt)}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="bb-kicker-mono">CONTRACT VALUE</div>
-                          <div style={{ fontSize: "0.84rem", fontWeight: 600, marginTop: "0.2rem" }}>
+                          <div style={{ fontSize: "0.9rem", fontWeight: 600, color: "#171717" }}>
                             {formatContractValue(
                               selectedItem.opportunity.contractValueMin,
                               selectedItem.opportunity.contractValueMax,
                               selectedItem.opportunity.contractCurrency
                             )}
                           </div>
+                          <div style={{ fontSize: "0.74rem", color: "#6b7280" }}>
+                            Contract value
+                          </div>
                         </div>
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: "0.55rem" }}>
+                        <Calendar size={16} strokeWidth={1.65} color="#6b7280" style={{ marginTop: "2px" }} />
                         <div>
-                          <div className="bb-kicker-mono">COUNTRY & DELIVERY</div>
-                          <div style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+                          <div style={{ fontSize: "0.9rem", fontWeight: 600, color: "#171717" }}>
+                            {formatDatePretty(selectedItem.opportunity.submissionDeadlineAt)}
+                          </div>
+                          <div style={{ fontSize: "0.74rem", color: "#6b7280" }}>
+                            Submission deadline
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Sub-tabs: Overview / Requirements / Analysis / Documents */}
+                    <div className="bs-inspector-tabs" role="tablist">
+                      {(
+                        [
+                          { id: "overview", label: "Overview" },
+                          { id: "requirements", label: "Requirements" },
+                          { id: "analysis", label: "Analysis" },
+                          { id: "documents", label: "Documents" },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={inspectorTab === t.id}
+                          data-active={inspectorTab === t.id}
+                          className="bs-inspector-tab"
+                          onClick={() => setInspectorTab(t.id)}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {inspectorTab === "overview" && (
+                      <div>
+                        <div style={{ fontSize: "0.84rem", fontWeight: 600, color: "#171717", marginBottom: "0.35rem" }}>
+                          Summary
+                        </div>
+                        <p
+                          style={{
+                            margin: 0,
+                            fontSize: "0.82rem",
+                            lineHeight: 1.55,
+                            color: "#4b5563",
+                            display: "-webkit-box",
+                            WebkitLineClamp: 5,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {selectedItem.opportunity.description}
+                        </p>
+
+                        <div className="bs-meta-kv">
+                          <div style={{ color: "#6b7280", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                            <Tag size={13} />
+                            Contract type
+                          </div>
+                          <div style={{ color: "#171717", fontWeight: 500 }}>
+                            {selectedItem.opportunity.normalizedServiceCategory ?? "Services"}
+                          </div>
+
+                          <div style={{ color: "#6b7280", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                            <MapPin size={13} />
+                            Location
+                          </div>
+                          <div style={{ color: "#171717", fontWeight: 500 }}>
                             {selectedItem.opportunity.deliveryLocation ??
                               selectedItem.opportunity.country ??
                               "Not stated"}
                           </div>
-                        </div>
-                        <div>
-                          <div className="bb-kicker-mono">PUBLISHED & SYNCED</div>
-                          <div style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
-                            Pub: {formatDateShort(selectedItem.opportunity.publishedAt)} · Sync:{" "}
-                            {formatDateShort(selectedItem.opportunity.lastSyncedAt)}
+
+                          <div style={{ color: "#6b7280", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                            <Building2 size={13} />
+                            Buyer
                           </div>
-                        </div>
-                        <div>
-                          <div className="bb-kicker-mono">SERVICE TAXONOMY</div>
-                          <div style={{ fontSize: "0.84rem", fontWeight: 600, marginTop: "0.2rem" }}>
-                            {selectedItem.opportunity.normalizedServiceCategory ?? "Other industries"}
-                            {selectedItem.opportunity.taxonomyConfidence
-                              ? ` (${selectedItem.opportunity.taxonomyConfidence})`
-                              : ""}
+                          <div style={{ color: "#171717", fontWeight: 500 }}>
+                            {selectedItem.opportunity.buyerOrganization ?? "Not stated"}
                           </div>
-                        </div>
-                        <div>
-                          <div className="bb-kicker-mono">PROCUREMENT METHOD</div>
-                          <div style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+
+                          <div style={{ color: "#6b7280", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                            <Clock size={13} />
+                            Method
+                          </div>
+                          <div style={{ color: "#171717", fontWeight: 500 }}>
                             {selectedItem.opportunity.procurementMethod ?? "Not stated"}
                           </div>
-                        </div>
-                      </div>
 
-                      {workflowJob && (
-                        <div
-                          style={{
-                            border: "1px solid var(--bb-border)",
-                            borderRadius: "6px",
-                            padding: "0.95rem 1rem",
-                            marginBottom: "1rem",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "0.75rem",
-                            background: "#fff",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: "0.5rem",
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <div className="bb-kicker-mono">
-                              DEEP INTELLIGENCE WORKFLOW ({workflowJob.stageLabel.toUpperCase()} ·{" "}
-                              {workflowJob.progressPercent}%)
+                          <div style={{ color: "#6b7280", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
+                            <Globe size={13} />
+                            Reference
+                          </div>
+                          <div className="bb-mono" style={{ color: "#171717", fontSize: "0.78rem" }}>
+                            {selectedItem.opportunity.externalReference ??
+                              selectedItem.opportunity.externalId}
+                          </div>
+                        </div>
+
+                        {selectedItem.opportunity.revisionHistory &&
+                          selectedItem.opportunity.revisionHistory.length > 1 && (
+                            <div
+                              style={{
+                                marginTop: "0.85rem",
+                                padding: "0.65rem 0.75rem",
+                                border: "1px solid #e6e7ea",
+                                borderRadius: "8px",
+                                background: "#fafafa",
+                                fontSize: "0.78rem",
+                                color: "#4b5563",
+                              }}
+                            >
+                              {selectedItem.opportunity.revisionHistory.length} revisions merged · Latest pub{" "}
+                              {formatDateShort(selectedItem.opportunity.publishedAt)}
                             </div>
-                            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
-                              {workflowJob.cacheHit && (
-                                <span className="bb-pill bb-pill-bid">Cached reuse ($0)</span>
-                              )}
-                              <span className="bb-pill bb-pill-demo">
-                                Cost: ${workflowJob.estimatedCostUsd.toFixed(4)}
-                              </span>
-                              {workflowJob.analysisSummary?.decisionRecommendation && (
+                          )}
+
+                        <div style={{ fontSize: "0.84rem", fontWeight: 600, color: "#171717", marginTop: "1rem", marginBottom: "0.45rem" }}>
+                          Qualification analysis
+                        </div>
+                        <button
+                          type="button"
+                          className="bs-qual-card"
+                          onClick={() => setInspectorTab("analysis")}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                            <MatchRing score={selectedItem.match.relevanceScore} />
+                            <div>
+                              <div style={{ fontSize: "0.86rem", fontWeight: 600, color: "#171717" }}>
+                                {selectedItem.match.relevanceScore >= 65
+                                  ? "Strong match"
+                                  : selectedItem.match.relevanceScore >= 40
+                                    ? "Moderate match"
+                                    : "Low match"}
+                              </div>
+                              <div style={{ fontSize: "0.77rem", color: "#6b7280", lineHeight: 1.4 }}>
+                                {selectedItem.match.eligibilitySummary}
+                              </div>
+                            </div>
+                          </div>
+                          <ChevronRight size={16} color="#6b7280" />
+                        </button>
+                      </div>
+                    )}
+
+                    {inspectorTab === "requirements" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+                        {workflowRequirements.length > 0 ? (
+                          workflowRequirements.map((req) => (
+                            <div
+                              key={req.id}
+                              style={{
+                                border: "1px solid #e6e7ea",
+                                borderRadius: "8px",
+                                padding: "0.65rem 0.75rem",
+                                fontSize: "0.8rem",
+                              }}
+                            >
+                              <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.25rem" }}>
+                                <span style={{ fontWeight: 600, color: "#171717" }}>
+                                  {req.category} ({req.mandatoryClassification})
+                                </span>
                                 <span
                                   className={
-                                    workflowJob.analysisSummary.decisionRecommendation === "Bid"
+                                    req.companyMatchingStatus === "matched" ||
+                                    req.companyMatchingStatus === "waived"
                                       ? "bb-pill bb-pill-bid"
-                                      : workflowJob.analysisSummary.decisionRecommendation === "Skip"
+                                      : req.companyMatchingStatus === "failed"
                                         ? "bb-pill bb-pill-skip"
                                         : "bb-pill bb-pill-ask"
                                   }
                                 >
-                                  Verdict: {workflowJob.analysisSummary.decisionRecommendation}
+                                  {req.companyMatchingStatus}
                                 </span>
+                              </div>
+                              <div style={{ color: "#374151" }}>{req.originalRequirementText}</div>
+                              {req.missingInformation && (
+                                <div style={{ color: "#9a3412", marginTop: "0.25rem", fontSize: "0.76rem" }}>
+                                  Gap: {req.missingInformation}
+                                </div>
                               )}
                             </div>
+                          ))
+                        ) : (
+                          <div style={{ fontSize: "0.82rem", color: "#6b7280", lineHeight: 1.5 }}>
+                            No extracted requirements yet. Run the deep dossier workflow or analyze this opportunity to extract verbatim verified requirements.
+                            <div style={{ marginTop: "0.75rem" }}>
+                              <button
+                                type="button"
+                                className="bs-btn-ink"
+                                disabled={workflowBusy}
+                                onClick={() => void handleRunDeepWorkflow(selectedItem)}
+                              >
+                                <FileText size={13} />
+                                {workflowBusy ? "Starting…" : "Extract requirements"}
+                              </button>
+                            </div>
                           </div>
+                        )}
+                      </div>
+                    )}
 
-                          <div
-                            style={{
-                              height: "6px",
-                              background: "var(--bb-cloud)",
-                              borderRadius: "3px",
-                              overflow: "hidden",
-                            }}
-                          >
-                            <div
-                              style={{
-                                height: "100%",
-                                width: `${workflowJob.progressPercent}%`,
-                                background:
-                                  workflowJob.stage === "failed"
-                                    ? "#b91c1c"
-                                    : "#FF5833",
-                                transition: "width 0.25s ease",
-                              }}
-                            />
-                          </div>
-
-                          {workflowJob.errorMessage && (
-                            <div className="bb-banner-error" style={{ fontSize: "0.8rem" }}>
-                              {workflowJob.errorMessage}
-                            </div>
-                          )}
-
-                          {workflowJob.analysisSummary?.summary && (
-                            <div style={{ fontSize: "0.82rem", color: "var(--bb-ink-secondary)" }}>
-                              {workflowJob.analysisSummary.summary}
-                            </div>
-                          )}
-
-                          {workflowDocuments.length > 0 && (
-                            <div>
-                              <div className="bb-kicker-mono" style={{ marginBottom: "0.3rem" }}>
-                                RETRIEVED & HASHED DOCUMENTS ({workflowDocuments.length})
-                              </div>
-                              <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
-                                {workflowDocuments.map((d) => (
-                                  <div
-                                    key={d.id}
-                                    style={{
-                                      fontSize: "0.78rem",
-                                      color: "var(--bb-ink-secondary)",
-                                      display: "flex",
-                                      gap: "0.45rem",
-                                      flexWrap: "wrap",
-                                      alignItems: "center",
-                                    }}
-                                  >
-                                    <span style={{ fontWeight: 600 }}>{d.title}</span>
-                                    <span className="bb-pill bb-pill-demo">
-                                      {d.documentRole} · {d.totalPages}p · {d.extractionStatus}
-                                    </span>
-                                    <span className="bb-mono" style={{ fontSize: "0.72rem" }}>
-                                      sha256:{d.documentHash.slice(0, 10)}
-                                    </span>
-                                    {d.securityFlags.length > 0 && (
-                                      <span className="bb-pill bb-pill-ask">
-                                        Flags: {d.securityFlags.join(", ")}
-                                      </span>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {workflowRequirements.length > 0 && (
-                            <div className="bb-table-wrap">
-                              <table className="bb-table">
-                                <thead>
-                                  <tr>
-                                    <th>Requirement</th>
-                                    <th>Evidence</th>
-                                    <th>Company Match</th>
-                                    <th>Recommended Action</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {workflowRequirements.map((req) => (
-                                    <tr key={req.id}>
-                                      <td style={{ fontSize: "0.8rem" }}>
-                                        <div style={{ fontWeight: 600 }}>
-                                          {req.category} ({req.mandatoryClassification})
-                                        </div>
-                                        <div>{req.originalRequirementText}</div>
-                                      </td>
-                                      <td style={{ fontSize: "0.78rem" }}>
-                                        <div>{req.evidenceVerificationStatus}</div>
-                                        {req.pageNumber && (
-                                          <div className="bb-mono">p.{req.pageNumber}</div>
-                                        )}
-                                      </td>
-                                      <td style={{ fontSize: "0.78rem" }}>
-                                        <span
-                                          className={
-                                            req.companyMatchingStatus === "matched" ||
-                                            req.companyMatchingStatus === "waived"
-                                              ? "bb-pill bb-pill-bid"
-                                              : req.companyMatchingStatus === "failed"
-                                                ? "bb-pill bb-pill-skip"
-                                                : "bb-pill bb-pill-ask"
-                                          }
-                                        >
-                                          {req.companyMatchingStatus}
-                                        </span>
-                                      </td>
-                                      <td style={{ fontSize: "0.78rem", color: "var(--bb-ink-secondary)" }}>
-                                        {req.missingInformation ? (
-                                          <div>
-                                            <strong>Gap:</strong> {req.missingInformation}
-                                          </div>
-                                        ) : null}
-                                        <div>{req.recommendedAction}</div>
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Distinct Match, Eligibility, and Win Probability Signals */}
-                      <div
-                        style={{
-                          border: "1px solid var(--bb-border)",
-                          borderRadius: "6px",
-                          padding: "0.95rem 1rem",
-                          marginBottom: "1rem",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.65rem",
-                        }}
-                      >
-                        <div className="bb-kicker-mono">
-                          COMPANY DNA MATCHING SIGNALS (DETERMINISTIC)
-                        </div>
-
-                        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
-                          <span className="bb-pill bb-pill-flame">
-                            Relevance: {selectedItem.match.relevanceScore}/100
+                    {inspectorTab === "analysis" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                        <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                          <span className={getEligibilityBadge(selectedItem.match.eligibilityStatus).className}>
+                            {getEligibilityBadge(selectedItem.match.eligibilityStatus).label}
                           </span>
-                          <span
-                            className={
-                              getEligibilityBadge(selectedItem.match.eligibilityStatus)
-                                .className
-                            }
-                          >
-                            {
-                              getEligibilityBadge(selectedItem.match.eligibilityStatus)
-                                .label
-                            }
-                          </span>
-                          <span
-                            className={
-                              getWinBandBadge(selectedItem.match.winProbabilityBand)
-                                .className
-                            }
-                          >
-                            {
-                              getWinBandBadge(selectedItem.match.winProbabilityBand)
-                                .label
-                            }
+                          <span className={getWinBandBadge(selectedItem.match.winProbabilityBand).className}>
+                            {getWinBandBadge(selectedItem.match.winProbabilityBand).label}
                           </span>
                         </div>
 
-                        <div style={{ fontSize: "0.82rem", color: "var(--bb-ink-secondary)" }}>
-                          <strong>Eligibility posture:</strong>{" "}
-                          {selectedItem.match.eligibilitySummary}
-                        </div>
-
-                        <div style={{ fontSize: "0.82rem", color: "var(--bb-ink-secondary)" }}>
-                          <strong>Win fit rationale:</strong>{" "}
+                        <div style={{ fontSize: "0.81rem", color: "#4b5563" }}>
                           {selectedItem.match.winProbabilityRationale}
                         </div>
 
-                        {selectedItem.match.matchedSignals.length > 0 && (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
-                            {selectedItem.match.matchedSignals.map((sig) => (
-                              <div
-                                key={sig}
-                                style={{
-                                  fontSize: "0.8rem",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: "0.35rem",
-                                  color: "#166534",
-                                }}
-                              >
-                                <CheckCircle2 size={13} strokeWidth={2} />
-                                <span>{sig}</span>
+                        {selectedItem.match.matchedSignals.map((sig) => (
+                          <div key={sig} style={{ fontSize: "0.79rem", display: "flex", alignItems: "center", gap: "0.35rem", color: "#166534" }}>
+                            <CheckCircle2 size={13} />
+                            <span>{sig}</span>
+                          </div>
+                        ))}
+
+                        {selectedItem.match.gapSignals.map((gap) => (
+                          <div key={gap} style={{ fontSize: "0.79rem", display: "flex", alignItems: "center", gap: "0.35rem", color: "#9a3412" }}>
+                            <AlertTriangle size={13} />
+                            <span>{gap}</span>
+                          </div>
+                        ))}
+
+                        {workflowJob && (
+                          <div style={{ border: "1px solid #e6e7ea", borderRadius: "8px", padding: "0.75rem", background: "#fafafa" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", fontWeight: 600 }}>
+                              <span>{workflowJob.stageLabel} ({workflowJob.progressPercent}%)</span>
+                              <span>${workflowJob.estimatedCostUsd.toFixed(4)}</span>
+                            </div>
+                            {workflowJob.analysisSummary?.summary && (
+                              <div style={{ fontSize: "0.79rem", color: "#4b5563", marginTop: "0.4rem" }}>
+                                {workflowJob.analysisSummary.summary}
                               </div>
-                            ))}
+                            )}
+                            {workflowJob.stage !== "completed" &&
+                              workflowJob.stage !== "failed" &&
+                              !workflowJob.cancelRequested && (
+                                <button
+                                  type="button"
+                                  className="bs-btn-soft"
+                                  style={{ marginTop: "0.5rem" }}
+                                  disabled={workflowBusy}
+                                  onClick={() => void handleCancelWorkflow(workflowJob.id)}
+                                >
+                                  Cancel workflow
+                                </button>
+                              )}
                           </div>
                         )}
 
-                        {selectedItem.match.gapSignals.length > 0 && (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
-                            {selectedItem.match.gapSignals.map((gap) => (
+                        <button
+                          type="button"
+                          className="bs-btn-soft"
+                          disabled={workflowBusy}
+                          onClick={() => void handleRunDeepWorkflow(selectedItem)}
+                        >
+                          <Sparkles size={13} />
+                          {workflowBusy
+                            ? "Running deep workflow…"
+                            : workflowJob?.stage === "completed"
+                              ? "Recheck deep dossier workflow"
+                              : "Run deep dossier workflow"}
+                        </button>
+                      </div>
+                    )}
+
+                    {inspectorTab === "documents" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem" }}>
+                        {selectedItem.opportunity.documents.length === 0 &&
+                        workflowDocuments.length === 0 ? (
+                          <div style={{ fontSize: "0.82rem", color: "#6b7280" }}>
+                            No separate attachments listed. Primary notice available via Original notice link.
+                          </div>
+                        ) : (
+                          <>
+                            {selectedItem.opportunity.documents.map((doc) => (
+                              <a
+                                key={`${doc.id}-${doc.url}`}
+                                href={doc.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="bs-btn-soft"
+                                style={{ justifyContent: "space-between" }}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {doc.title}
+                                </span>
+                                <ExternalLink size={12} />
+                              </a>
+                            ))}
+                            {workflowDocuments.map((d) => (
                               <div
-                                key={gap}
+                                key={d.id}
                                 style={{
-                                  fontSize: "0.8rem",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: "0.35rem",
-                                  color: "#9a3412",
+                                  border: "1px solid #e6e7ea",
+                                  borderRadius: "8px",
+                                  padding: "0.55rem 0.7rem",
+                                  fontSize: "0.78rem",
+                                  color: "#4b5563",
                                 }}
                               >
-                                <AlertTriangle size={13} strokeWidth={2} />
-                                <span>{gap}</span>
+                                <div style={{ fontWeight: 600, color: "#171717" }}>{d.title}</div>
+                                <div>
+                                  {d.documentRole} · {d.totalPages}p · {d.extractionStatus}
+                                </div>
                               </div>
                             ))}
-                          </div>
+                          </>
                         )}
                       </div>
+                    )}
+                  </div>
 
-                      {/* Eligibility Restrictions & Documents */}
-                      {(selectedItem.opportunity.eligibilityRestrictions.length > 0 ||
-                        selectedItem.opportunity.documents.length > 0) && (
-                        <div
-                          style={{
-                            border: "1px solid var(--bb-border)",
-                            borderRadius: "6px",
-                            padding: "0.9rem 1rem",
-                            marginBottom: "1rem",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "0.6rem",
-                          }}
-                        >
-                          {selectedItem.opportunity.eligibilityRestrictions.length > 0 && (
-                            <div>
-                              <div className="bb-kicker-mono" style={{ marginBottom: "0.3rem" }}>
-                                <Globe size={11} style={{ display: "inline", marginRight: "0.25rem" }} />
-                                BUYER ELIGIBILITY NOTES
-                              </div>
-                              <ul style={{ margin: 0, paddingLeft: "1.1rem", fontSize: "0.82rem", color: "var(--bb-ink-secondary)" }}>
-                                {selectedItem.opportunity.eligibilityRestrictions.map((r) => (
-                                  <li key={r}>{r}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
+                  {/* Sticky Bottom Inspector CTA Bar */}
+                  <div className="bs-inspector-footer">
+                    {selectedItem.userState.linkedBriefId ? (
+                      <Link
+                        href={`/analyzer?brief=${encodeURIComponent(
+                          selectedItem.userState.linkedBriefId
+                        )}`}
+                        className="bs-btn-ink"
+                      >
+                        <span>View full analysis</span>
+                        <ArrowRight size={14} />
+                      </Link>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bs-btn-ink"
+                        disabled={analyzingId === selectedItem.opportunity.id}
+                        onClick={() => void handleAnalyzeOpportunity(selectedItem)}
+                      >
+                        <span>
+                          {analyzingId === selectedItem.opportunity.id
+                            ? "Analyzing…"
+                            : "View full analysis"}
+                        </span>
+                        <ArrowRight size={14} />
+                      </button>
+                    )}
 
-                          {selectedItem.opportunity.documents.length > 0 && (
-                            <div>
-                              <div className="bb-kicker-mono" style={{ marginBottom: "0.3rem" }}>
-                                <FileText size={11} style={{ display: "inline", marginRight: "0.25rem" }} />
-                                PROCUREMENT DOCUMENTS ({selectedItem.opportunity.documents.length})
-                              </div>
-                              <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem" }}>
-                                {selectedItem.opportunity.documents.map((doc) => (
-                                  <a
-                                    key={`${doc.id}-${doc.url}`}
-                                    href={doc.url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    style={{
-                                      fontSize: "0.82rem",
-                                      color: "var(--bs-ink)",
-                                      textDecoration: "underline",
-                                      display: "inline-flex",
-                                      alignItems: "center",
-                                      gap: "0.3rem",
-                                    }}
-                                  >
-                                    {doc.title}
-                                    <ExternalLink size={11} />
-                                  </a>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Notice Description */}
-                      <div>
-                        <div className="bb-kicker-mono" style={{ marginBottom: "0.4rem" }}>
-                          <Clock size={11} style={{ display: "inline", marginRight: "0.25rem" }} />
-                          OPPORTUNITY DESCRIPTION
-                        </div>
-                        <div
-                          style={{
-                            fontSize: "0.85rem",
-                            lineHeight: 1.55,
-                            color: "var(--bb-ink-secondary)",
-                            whiteSpace: "pre-wrap",
-                          }}
-                        >
-                          {selectedItem.opportunity.description}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
+                    <button
+                      type="button"
+                      className="bs-btn-soft"
+                      style={{ justifyContent: "center" }}
+                      disabled={actionBusyId === selectedItem.opportunity.id}
+                      onClick={() => void handleAddToBidWorkspace(selectedItem)}
+                    >
+                      <BriefcaseBusiness size={14} strokeWidth={1.75} />
+                      <span>
+                        {selectedItem.userState.bidWorkspaceStatus
+                          ? "In workspace"
+                          : "Add to workspace"}
+                      </span>
+                    </button>
+                  </div>
+                </aside>
+              )}
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

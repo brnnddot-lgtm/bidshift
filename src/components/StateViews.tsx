@@ -13,10 +13,13 @@ export function PageHeader({
   subtitle?: string;
   actions?: React.ReactNode;
 }) {
+  const cleanBreadcrumb = kicker?.startsWith("<")
+    ? `Workspace  ›  ${title}`
+    : kicker;
   return (
     <header className="bb-page-toolbar">
       <div>
-        {kicker && <div className="bb-kicker-mono">{kicker}</div>}
+        {cleanBreadcrumb && <div className="bs-breadcrumb">{cleanBreadcrumb}</div>}
         <h1 className="bb-page-title">{title}</h1>
         {subtitle && <p className="bb-page-desc">{subtitle}</p>}
       </div>

@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { DatabaseConfigError, type QueryExecutor } from "../briefs-db";
+import type { DeadlineIntelligenceReport } from "./deadline-intelligence";
 import type {
+  DecisionDimension,
+  DimensionAssessment,
   RawExtractedRequirementCandidate,
   StructuredRequirementV1,
   StructuredRequirementsBundleV1,
 } from "./requirement-schema";
+import type { ExtractionCoverageReport } from "./section-processor";
 
 function getDefaultQueryExecutor(): QueryExecutor {
   const connectionString = process.env.DATABASE_URL?.trim();
@@ -78,6 +82,11 @@ export interface AnalysisJobRecord {
   documentIds: string[];
   rawCandidates?: RawExtractedRequirementCandidate[] | null;
   extractedRequirements: StructuredRequirementsBundleV1 | null;
+  evaluationVersion?: number;
+  extractionMode?: "single_pass" | "selective_multi_pass";
+  coverageReport?: ExtractionCoverageReport | null;
+  deadlineReport?: DeadlineIntelligenceReport | null;
+  dimensionAssessments?: Record<DecisionDimension, DimensionAssessment> | null;
   analysisSummary: {
     overallEligibility: string;
     decisionRecommendation: string;
@@ -156,6 +165,15 @@ export function mapAnalysisJobRow(row: Record<string, unknown>): AnalysisJobReco
     ),
     extractedRequirements: parseJsonOrNull<StructuredRequirementsBundleV1>(
       row.extracted_requirements_json
+    ),
+    evaluationVersion: row.evaluation_version !== undefined && row.evaluation_version !== null
+      ? Number(row.evaluation_version)
+      : undefined,
+    extractionMode: row.extraction_mode === "selective_multi_pass" ? "selective_multi_pass" : "single_pass",
+    coverageReport: parseJsonOrNull<ExtractionCoverageReport>(row.coverage_report_json),
+    deadlineReport: parseJsonOrNull<DeadlineIntelligenceReport>(row.deadline_report_json),
+    dimensionAssessments: parseJsonOrNull<Record<DecisionDimension, DimensionAssessment>>(
+      row.dimension_assessments_json
     ),
     analysisSummary: parseJsonOrNull<AnalysisJobRecord["analysisSummary"]>(
       row.analysis_summary_json
@@ -331,6 +349,11 @@ export async function updateAnalysisJobProgress(
     cacheHit?: boolean;
     rawCandidates?: RawExtractedRequirementCandidate[] | null;
     extractedRequirements?: StructuredRequirementsBundleV1 | null;
+    evaluationVersion?: number;
+    extractionMode?: "single_pass" | "selective_multi_pass";
+    coverageReport?: ExtractionCoverageReport | null;
+    deadlineReport?: DeadlineIntelligenceReport | null;
+    dimensionAssessments?: Record<DecisionDimension, DimensionAssessment> | null;
     analysisSummary?: AnalysisJobRecord["analysisSummary"];
     estimatedCostUsd?: number;
     providerModel?: string | null;
@@ -363,6 +386,11 @@ export async function updateAnalysisJobProgress(
          provider_model = COALESCE($18, provider_model),
          error_message = $19,
          raw_candidates_json = COALESCE($20::jsonb, raw_candidates_json),
+         evaluation_version = COALESCE($21, evaluation_version),
+         extraction_mode = COALESCE($22, extraction_mode),
+         coverage_report_json = COALESCE($23::jsonb, coverage_report_json),
+         deadline_report_json = COALESCE($24::jsonb, deadline_report_json),
+         dimension_assessments_json = COALESCE($25::jsonb, dimension_assessments_json),
          updated_at = NOW()
      WHERE id = $1 AND user_id = $2
      RETURNING *`,
@@ -389,6 +417,11 @@ export async function updateAnalysisJobProgress(
       params.providerModel ?? null,
       params.errorMessage ?? null,
       params.rawCandidates ? JSON.stringify(params.rawCandidates) : null,
+      params.evaluationVersion ?? null,
+      params.extractionMode ?? null,
+      params.coverageReport ? JSON.stringify(params.coverageReport) : null,
+      params.deadlineReport ? JSON.stringify(params.deadlineReport) : null,
+      params.dimensionAssessments ? JSON.stringify(params.dimensionAssessments) : null,
     ]
   );
 
@@ -423,8 +456,72 @@ export async function saveStructuredRequirementsForJob(
     discoveredOpportunityId: string;
     requirements: readonly StructuredRequirementV1[];
   },
-  query: QueryExecutor = getDefaultQueryExecutor()
+  query?: QueryExecutor
 ): Promise<void> {
+  if (!query) {
+    const connectionString = process.env.DATABASE_URL?.trim();
+    if (!connectionString) {
+      throw new DatabaseConfigError();
+    }
+    const sql = neon(connectionString);
+    if (params.requirements.length === 0) {
+      await sql.query(
+        `DELETE FROM structured_requirements WHERE job_id = $1 AND user_id = $2`,
+        [params.jobId, params.userId]
+      );
+      return;
+    }
+
+    const tuples: string[] = [];
+    const values: unknown[] = [];
+    for (let i = 0; i < params.requirements.length; i++) {
+      const req = params.requirements[i]!;
+      const base = i * 18;
+      tuples.push(
+        `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}::jsonb, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18})`
+      );
+      values.push(
+        req.id,
+        params.jobId,
+        params.userId,
+        params.companyId,
+        params.discoveredOpportunityId,
+        req.schemaVersion,
+        i,
+        req.category,
+        req.mandatoryClassification,
+        req.originalRequirementText,
+        req.structuredCondition ? JSON.stringify(req.structuredCondition) : null,
+        req.documentId,
+        req.pageNumber,
+        req.supportingQuotation,
+        req.evidenceVerificationStatus,
+        req.companyMatchingStatus,
+        req.missingInformation,
+        req.recommendedAction
+      );
+    }
+
+    await sql.transaction([
+      sql.query(
+        `DELETE FROM structured_requirements WHERE job_id = $1 AND user_id = $2`,
+        [params.jobId, params.userId]
+      ),
+      sql.query(
+        `INSERT INTO structured_requirements (
+           id, job_id, user_id, company_id, discovered_opportunity_id,
+           schema_version, requirement_index, category, mandatory_classification,
+           original_text, structured_condition_json, document_id, page_number,
+           supporting_quotation, evidence_verification_status, company_matching_status,
+           missing_information, recommended_action
+         )
+         VALUES ${tuples.join(", ")}`,
+        values
+      ),
+    ]);
+    return;
+  }
+
   await query(
     `DELETE FROM structured_requirements
      WHERE job_id = $1 AND user_id = $2`,
