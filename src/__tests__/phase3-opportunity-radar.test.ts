@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { QueryExecutor } from "../lib/briefs-db";
 import type { CompanyProfileContext } from "../lib/company-context";
 import type { CompanyWorkspaceBundle } from "../lib/company-dna-types";
+import { inngestFunctions } from "../lib/inngest/functions";
 import { normalizeUkContractsFinderRelease } from "../lib/radar/adapters/uk-contracts-finder";
 import { normalizeWorldBankNotice } from "../lib/radar/adapters/world-bank";
 import { RateLimitedHttpClient } from "../lib/radar/http-client";
@@ -643,5 +644,13 @@ describe("Phase 3 — Opportunity Radar", () => {
     expect(j2.briefId).toBe("brief_saved_99");
     expect(analyzeMock).toHaveBeenCalledTimes(callsAfterFirst);
     expect(usageEvents).toEqual([{ cacheHit: false }, { cacheHit: true }]);
+  });
+
+  it("exports durable Inngest Radar sync functions cleanly", () => {
+    expect(inngestFunctions).toHaveLength(2);
+    expect(inngestFunctions.map((fn) => fn.id("bidsift"))).toEqual([
+      "bidsift-radar-scheduled-sync",
+      "bidsift-radar-sync-requested",
+    ]);
   });
 });
