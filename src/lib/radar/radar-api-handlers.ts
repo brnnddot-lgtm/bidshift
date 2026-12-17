@@ -8,6 +8,12 @@ import {
 import { buildCompanyProfileContextFromBundle } from "../company-context";
 import { getCompanyWorkspaceBundle } from "../company-db";
 import { inngest } from "../inngest/client";
+import {
+  BudgetExceededError,
+  assertWithinAiSpendingLimit,
+  finalizeReservedAiUsage,
+  reserveAiBudgetSlot,
+} from "../intelligence/cost-protection";
 import { UnauthorizedError, requireUserId } from "../server-auth";
 import { SOURCE_FEASIBILITY_CATALOG } from "./adapters";
 import {
@@ -44,6 +50,7 @@ export interface RadarHandlerDeps {
   saveBrief?: typeof saveAnalyzedBrief;
   getSavedBrief?: typeof getSavedBriefForUser;
   recordUsage?: typeof recordAiUsageEvent;
+  checkBudget?: typeof assertWithinAiSpendingLimit;
   linkWorkspace?: typeof linkOpportunityToWorkspaceForUser;
   sendInngestEvent?: (payload: {
     name: string;
@@ -55,6 +62,16 @@ export interface RadarHandlerDeps {
 function handleError(err: unknown, context: string) {
   if (err instanceof UnauthorizedError) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (err instanceof BudgetExceededError) {
+    return NextResponse.json(
+      {
+        error: err.message,
+        code: "AI_BUDGET_EXCEEDED",
+        budgetStatus: err.budgetStatus,
+      },
+      { status: 429 }
+    );
   }
   return NextResponse.json(
     { error: `${context}: ${sanitizeDatabaseErrorMessage(err)}` },
@@ -419,8 +436,32 @@ export async function handlePostAnalyzeOpportunity(
       });
     }
 
+    const useAtomicReserve = !deps.recordUsage && !deps.checkBudget;
+    let reservationId: string | null = null;
+    if (useAtomicReserve) {
+      const res = await reserveAiBudgetSlot({
+        userId,
+        opportunityId: opp.id,
+        contentHash: opp.contentHash,
+        profileVersion,
+        providerModel: "google/gemini-2.5-flash-lite",
+        reserveAmountUsd: ESTIMATED_GEMINI_FLASH_LITE_CALL_USD,
+      });
+      reservationId = res.reservationId;
+    } else if (deps.checkBudget) {
+      await deps.checkBudget(userId, ESTIMATED_GEMINI_FLASH_LITE_CALL_USD);
+    }
+
     lockKey = `${userId}:${opp.id}:${opp.contentHash}:${profileVersion ?? 0}`;
     if (IN_FLIGHT_ANALYSES.has(lockKey)) {
+      if (reservationId) {
+        await finalizeReservedAiUsage({
+          reservationId,
+          userId,
+          status: "released",
+          estimatedCostUsd: 0,
+        }).catch(() => undefined);
+      }
       return NextResponse.json(
         {
           error:
@@ -431,50 +472,72 @@ export async function handlePostAnalyzeOpportunity(
     }
     IN_FLIGHT_ANALYSES.add(lockKey);
 
-    const briefText = buildBriefTextFromDiscoveredOpportunity(opp);
-    const analyzeFn = deps.analyze ?? analyzeBrief;
-    const analysis = await analyzeFn(briefText, { profile });
+    try {
+      const briefText = buildBriefTextFromDiscoveredOpportunity(opp);
+      const analyzeFn = deps.analyze ?? analyzeBrief;
+      const analysis = await analyzeFn(briefText, { profile });
 
-    const saveBriefFn = deps.saveBrief ?? saveAnalyzedBrief;
-    const saved = await saveBriefFn({
-      userId,
-      pastedText: briefText,
-      sourceUrl: opp.noticeUrl,
-      buyer: opp.buyerOrganization,
-      analysis,
-      companyId: bundle.company?.id ?? null,
-      profileVersion,
-      evaluationVersion: analysis.evaluationMeta?.evaluationVersion ?? 2,
-      profileSnapshot: analysis.evaluationMeta?.profileSnapshot ?? null,
-      discoveredOpportunityId: opp.id,
-      contentHash: opp.contentHash,
-    });
+      const saveBriefFn = deps.saveBrief ?? saveAnalyzedBrief;
+      const saved = await saveBriefFn({
+        userId,
+        pastedText: briefText,
+        sourceUrl: opp.noticeUrl,
+        buyer: opp.buyerOrganization,
+        analysis,
+        companyId: bundle.company?.id ?? null,
+        profileVersion,
+        evaluationVersion: analysis.evaluationMeta?.evaluationVersion ?? 2,
+        profileSnapshot: analysis.evaluationMeta?.profileSnapshot ?? null,
+        discoveredOpportunityId: opp.id,
+        contentHash: opp.contentHash,
+      });
 
-    await linkWorkspaceFn({
-      userId,
-      companyId: bundle.company?.id ?? null,
-      opportunityId: opp.id,
-      linkedBriefId: saved.id,
-      bidWorkspaceStatus: analysis.decision === "Bid" ? "in_bid" : "shortlisted",
-    });
+      await linkWorkspaceFn({
+        userId,
+        companyId: bundle.company?.id ?? null,
+        opportunityId: opp.id,
+        linkedBriefId: saved.id,
+        bidWorkspaceStatus: analysis.decision === "Bid" ? "in_bid" : "shortlisted",
+      });
 
-    await recordUsageFn({
-      userId,
-      opportunityId: opp.id,
-      briefId: saved.id,
-      contentHash: opp.contentHash,
-      profileVersion,
-      providerModel: "google/gemini-2.5-flash-lite",
-      cacheHit: false,
-      estimatedCostUsd: ESTIMATED_GEMINI_FLASH_LITE_CALL_USD,
-      status: "completed",
-    });
+      if (reservationId) {
+        await finalizeReservedAiUsage({
+          reservationId,
+          userId,
+          briefId: saved.id,
+          estimatedCostUsd: ESTIMATED_GEMINI_FLASH_LITE_CALL_USD,
+          status: "completed",
+        });
+      } else {
+        await recordUsageFn({
+          userId,
+          opportunityId: opp.id,
+          briefId: saved.id,
+          contentHash: opp.contentHash,
+          profileVersion,
+          providerModel: "google/gemini-2.5-flash-lite",
+          cacheHit: false,
+          estimatedCostUsd: ESTIMATED_GEMINI_FLASH_LITE_CALL_USD,
+          status: "completed",
+        });
+      }
 
-    return NextResponse.json({
-      briefId: saved.id,
-      brief: saved,
-      cacheHit: false,
-    });
+      return NextResponse.json({
+        briefId: saved.id,
+        brief: saved,
+        cacheHit: false,
+      });
+    } catch (innerErr) {
+      if (reservationId) {
+        await finalizeReservedAiUsage({
+          reservationId,
+          userId,
+          status: "released",
+          estimatedCostUsd: 0,
+        }).catch(() => undefined);
+      }
+      throw innerErr;
+    }
   } catch (err) {
     return handleError(err, "Failed to analyze discovered opportunity");
   } finally {

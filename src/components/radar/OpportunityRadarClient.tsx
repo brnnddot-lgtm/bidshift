@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import Link from "next/link";
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import type {
   AiUsageSummary,
   EligibilityMatchStatus,
@@ -31,6 +31,14 @@ import type {
   RadarSourceId,
   SourceFeasibilityEntry,
 } from "../../lib/radar/types";
+import {
+  NORMALIZED_SERVICE_CATEGORIES,
+  type NormalizedServiceCategory,
+} from "../../lib/intelligence/taxonomy";
+import type { AnalysisJobRecord } from "../../lib/intelligence/analysis-jobs-db";
+import type { ProcurementDocumentRecord } from "../../lib/intelligence/document-intelligence";
+import type { StructuredRequirementV1 } from "../../lib/intelligence/requirement-schema";
+import type { AiBudgetStatus } from "../../lib/intelligence/cost-protection";
 import type { WorkspaceBriefEntry } from "../../lib/workspace-helpers";
 import { OpportunitiesTable } from "../OpportunitiesTable";
 import { EmptyState, ErrorState } from "../StateViews";
@@ -43,6 +51,7 @@ interface RadarFeedPayload {
   facets: {
     countries: string[];
     services: string[];
+    normalizedCategories?: string[];
   };
   sources: RadarSourceHealthRecord[];
   aiUsage: AiUsageSummary;
@@ -138,6 +147,7 @@ export function OpportunityRadarClient({
     EligibilityMatchStatus | "all"
   >("all");
   const [countryFilter, setCountryFilter] = useState("");
+  const [taxonomyFilter, setTaxonomyFilter] = useState<NormalizedServiceCategory | "">("");
   const [minScore, setMinScore] = useState<number>(0);
   const [internationalOnly, setInternationalOnly] = useState(false);
   const [excludeExpired, setExcludeExpired] = useState(true);
@@ -150,6 +160,11 @@ export function OpportunityRadarClient({
   const [syncing, setSyncing] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const [workflowBusy, setWorkflowBusy] = useState(false);
+  const [workflowJob, setWorkflowJob] = useState<AnalysisJobRecord | null>(null);
+  const [workflowRequirements, setWorkflowRequirements] = useState<StructuredRequirementV1[]>([]);
+  const [workflowDocuments, setWorkflowDocuments] = useState<ProcurementDocumentRecord[]>([]);
+  const [budgetStatus, setBudgetStatus] = useState<AiBudgetStatus | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -168,6 +183,7 @@ export function OpportunityRadarClient({
       sort?: OpportunitySortOption;
       search?: string;
       country?: string;
+      service?: NormalizedServiceCategory | "";
       minScore?: number;
     }) => {
       const targetTab = opts?.tab ?? tab;
@@ -180,6 +196,7 @@ export function OpportunityRadarClient({
       const targetSort = opts?.sort ?? sortBy;
       const targetSearch = opts?.search ?? searchQuery;
       const targetCountry = opts?.country ?? countryFilter;
+      const targetService = opts?.service ?? taxonomyFilter;
       const targetMinScore = opts?.minScore ?? minScore;
 
       setLoading(true);
@@ -197,6 +214,7 @@ export function OpportunityRadarClient({
         });
         if (targetSearch.trim()) params.set("search", targetSearch.trim());
         if (targetCountry.trim()) params.set("country", targetCountry.trim());
+        if (targetService) params.set("service", targetService);
         if (targetMinScore > 0) params.set("minScore", String(targetMinScore));
 
         const res = await fetch(`/api/radar/opportunities?${params.toString()}`);
@@ -231,10 +249,162 @@ export function OpportunityRadarClient({
       sortBy,
       searchQuery,
       countryFilter,
+      taxonomyFilter,
       minScore,
       selectedId,
     ]
   );
+
+  const selectedItem =
+    feed.items.find((it) => it.opportunity.id === selectedId) ??
+    feed.items[0] ??
+    null;
+
+  useEffect(() => {
+    let active = true;
+    const oppId = selectedItem?.opportunity.id ?? null;
+
+    fetch("/api/radar/budget")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((bData: { budgetStatus?: AiBudgetStatus } | null) => {
+        if (active && bData?.budgetStatus) setBudgetStatus(bData.budgetStatus);
+      })
+      .catch(() => undefined);
+
+    if (!oppId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    fetch(`/api/radar/analysis-jobs?opportunityId=${encodeURIComponent(oppId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (jobsPayload: { jobs?: AnalysisJobRecord[] } | null) => {
+        if (!active) return;
+        const latest = jobsPayload?.jobs?.[0] ?? null;
+        if (!latest) {
+          setWorkflowJob(null);
+          setWorkflowRequirements([]);
+          setWorkflowDocuments([]);
+          return;
+        }
+        const detailRes = await fetch(`/api/radar/analysis-jobs/${latest.id}`);
+        if (!active) return;
+        if (!detailRes.ok) {
+          setWorkflowJob(latest);
+          return;
+        }
+        const detail = (await detailRes.json()) as {
+          job: AnalysisJobRecord;
+          requirements: StructuredRequirementV1[];
+          documents: ProcurementDocumentRecord[];
+          budgetStatus?: AiBudgetStatus;
+        };
+        if (!active) return;
+        setWorkflowJob(detail.job);
+        setWorkflowRequirements(detail.requirements ?? []);
+        setWorkflowDocuments(detail.documents ?? []);
+        if (detail.budgetStatus) setBudgetStatus(detail.budgetStatus);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [selectedItem?.opportunity.id]);
+
+  useEffect(() => {
+    if (
+      !workflowJob ||
+      workflowJob.stage === "completed" ||
+      workflowJob.stage === "failed" ||
+      workflowJob.cancelRequested
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void fetch(`/api/radar/analysis-jobs/${workflowJob.id}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            detail: {
+              job?: AnalysisJobRecord;
+              requirements?: StructuredRequirementV1[];
+              documents?: ProcurementDocumentRecord[];
+              budgetStatus?: AiBudgetStatus;
+            } | null
+          ) => {
+            if (!detail?.job) return;
+            setWorkflowJob(detail.job);
+            setWorkflowRequirements(detail.requirements ?? []);
+            setWorkflowDocuments(detail.documents ?? []);
+            if (detail.budgetStatus) setBudgetStatus(detail.budgetStatus);
+          }
+        )
+        .catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [workflowJob]);
+
+  async function handleRunDeepWorkflow(item: MatchedOpportunityItem, forceRefresh = false) {
+    setWorkflowBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch("/api/radar/analysis-jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          opportunityId: item.opportunity.id,
+          forceRefresh,
+        }),
+      });
+      const data = (await res.json()) as {
+        job?: AnalysisJobRecord;
+        requirements?: StructuredRequirementV1[];
+        documents?: ProcurementDocumentRecord[];
+        deduplicated?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error ?? `Workflow start failed (${res.status})`);
+      }
+      setWorkflowJob(data.job);
+      if (data.requirements) setWorkflowRequirements(data.requirements);
+      if (data.documents) setWorkflowDocuments(data.documents);
+      setStatusMsg(
+        data.deduplicated
+          ? "Reused matching dossier intelligence job (0 duplicate AI calls)."
+          : "Durable document & requirement workflow queued via Inngest."
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not queue deep dossier analysis."
+      );
+    } finally {
+      setWorkflowBusy(false);
+    }
+  }
+
+  async function handleCancelWorkflow(jobId: string) {
+    setWorkflowBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/radar/analysis-jobs/${jobId}/cancel`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as { job?: AnalysisJobRecord; error?: string };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error ?? "Cancel failed");
+      }
+      setWorkflowJob(data.job);
+      setStatusMsg("Analysis job cancelled.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to cancel job.");
+    } finally {
+      setWorkflowBusy(false);
+    }
+  }
 
   async function handleSyncSources(targetSource?: RadarSourceId) {
     setSyncing(true);
@@ -418,11 +588,6 @@ export function OpportunityRadarClient({
     }
   }
 
-  const selectedItem =
-    feed.items.find((it) => it.opportunity.id === selectedId) ??
-    feed.items[0] ??
-    null;
-
   const totalPages = Math.max(1, Math.ceil(feed.totalCount / feed.pageSize));
 
   return (
@@ -456,6 +621,9 @@ export function OpportunityRadarClient({
             <span className="bb-pill bb-pill-sand" title="AI Cost Protection Active">
               <Zap size={11} strokeWidth={2} style={{ marginRight: "0.25rem" }} />
               On-demand AI · {feed.aiUsage.callsLast30Days} calls ({feed.aiUsage.cacheHitsLast30Days} cached)
+              {budgetStatus
+                ? ` · $${budgetStatus.dailySpendUsd.toFixed(4)} / $${budgetStatus.policy.dailyLimitUsd.toFixed(2)} daily`
+                : ""}
             </span>
           </div>
 
@@ -761,6 +929,31 @@ export function OpportunityRadarClient({
                 </div>
 
                 <div>
+                  <label className="bb-kicker-mono" htmlFor="radar-filter-taxonomy">
+                    Service Taxonomy
+                  </label>
+                  <select
+                    id="radar-filter-taxonomy"
+                    className="bb-input"
+                    style={{ marginTop: "0.25rem", padding: "0.4rem 0.55rem", fontSize: "0.82rem" }}
+                    value={taxonomyFilter}
+                    onChange={(e) => {
+                      const nextSvc = e.target.value as NormalizedServiceCategory | "";
+                      setTaxonomyFilter(nextSvc);
+                      setPage(1);
+                      void loadFeed({ service: nextSvc, page: 1 });
+                    }}
+                  >
+                    <option value="">All service categories</option>
+                    {NORMALIZED_SERVICE_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
                   <label className="bb-kicker-mono" htmlFor="radar-filter-score">
                     Minimum Relevance
                   </label>
@@ -915,6 +1108,11 @@ export function OpportunityRadarClient({
                               <span className="bb-pill bb-pill-demo">
                                 {getSourceShortLabel(opp.sourceId)}
                               </span>
+                              {opp.normalizedServiceCategory && (
+                                <span className="bb-pill bb-pill-sand">
+                                  {opp.normalizedServiceCategory}
+                                </span>
+                              )}
                               {opp.country && (
                                 <span style={{ fontSize: "0.76rem", color: "var(--bb-ink-muted)" }}>
                                   {opp.country}
@@ -1168,6 +1366,34 @@ export function OpportunityRadarClient({
 
                         <button
                           type="button"
+                          className="bb-btn bb-btn-dark"
+                          disabled={workflowBusy}
+                          onClick={() => void handleRunDeepWorkflow(selectedItem)}
+                        >
+                          <FileText size={13} strokeWidth={1.85} aria-hidden="true" />
+                          {workflowBusy
+                            ? "Starting workflow…"
+                            : workflowJob?.stage === "completed"
+                              ? "Open / recheck deep dossier"
+                              : "Run deep dossier workflow"}
+                        </button>
+
+                        {workflowJob &&
+                          workflowJob.stage !== "completed" &&
+                          workflowJob.stage !== "failed" &&
+                          !workflowJob.cancelRequested && (
+                            <button
+                              type="button"
+                              className="bb-btn"
+                              disabled={workflowBusy}
+                              onClick={() => void handleCancelWorkflow(workflowJob.id)}
+                            >
+                              Cancel workflow
+                            </button>
+                          )}
+
+                        <button
+                          type="button"
                           className="bb-btn"
                           disabled={actionBusyId === selectedItem.opportunity.id}
                           onClick={() => void handleToggleSave(selectedItem)}
@@ -1216,7 +1442,197 @@ export function OpportunityRadarClient({
                             {formatDateShort(selectedItem.opportunity.lastSyncedAt)}
                           </div>
                         </div>
+                        <div>
+                          <div className="bb-kicker-mono">SERVICE TAXONOMY</div>
+                          <div style={{ fontSize: "0.84rem", fontWeight: 600, marginTop: "0.2rem" }}>
+                            {selectedItem.opportunity.normalizedServiceCategory ?? "Other industries"}
+                            {selectedItem.opportunity.taxonomyConfidence
+                              ? ` (${selectedItem.opportunity.taxonomyConfidence})`
+                              : ""}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="bb-kicker-mono">PROCUREMENT METHOD</div>
+                          <div style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+                            {selectedItem.opportunity.procurementMethod ?? "Not stated"}
+                          </div>
+                        </div>
                       </div>
+
+                      {workflowJob && (
+                        <div
+                          style={{
+                            border: "1px solid var(--bb-border)",
+                            borderRadius: "6px",
+                            padding: "0.95rem 1rem",
+                            marginBottom: "1rem",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "0.75rem",
+                            background: "#fff",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: "0.5rem",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div className="bb-kicker-mono">
+                              DEEP INTELLIGENCE WORKFLOW ({workflowJob.stageLabel.toUpperCase()} ·{" "}
+                              {workflowJob.progressPercent}%)
+                            </div>
+                            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                              {workflowJob.cacheHit && (
+                                <span className="bb-pill bb-pill-bid">Cached reuse ($0)</span>
+                              )}
+                              <span className="bb-pill bb-pill-demo">
+                                Cost: ${workflowJob.estimatedCostUsd.toFixed(4)}
+                              </span>
+                              {workflowJob.analysisSummary?.decisionRecommendation && (
+                                <span
+                                  className={
+                                    workflowJob.analysisSummary.decisionRecommendation === "Bid"
+                                      ? "bb-pill bb-pill-bid"
+                                      : workflowJob.analysisSummary.decisionRecommendation === "Skip"
+                                        ? "bb-pill bb-pill-skip"
+                                        : "bb-pill bb-pill-ask"
+                                  }
+                                >
+                                  Verdict: {workflowJob.analysisSummary.decisionRecommendation}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              height: "6px",
+                              background: "var(--bb-cloud)",
+                              borderRadius: "3px",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                height: "100%",
+                                width: `${workflowJob.progressPercent}%`,
+                                background:
+                                  workflowJob.stage === "failed"
+                                    ? "#b91c1c"
+                                    : "#FF5833",
+                                transition: "width 0.25s ease",
+                              }}
+                            />
+                          </div>
+
+                          {workflowJob.errorMessage && (
+                            <div className="bb-banner-error" style={{ fontSize: "0.8rem" }}>
+                              {workflowJob.errorMessage}
+                            </div>
+                          )}
+
+                          {workflowJob.analysisSummary?.summary && (
+                            <div style={{ fontSize: "0.82rem", color: "var(--bb-ink-secondary)" }}>
+                              {workflowJob.analysisSummary.summary}
+                            </div>
+                          )}
+
+                          {workflowDocuments.length > 0 && (
+                            <div>
+                              <div className="bb-kicker-mono" style={{ marginBottom: "0.3rem" }}>
+                                RETRIEVED & HASHED DOCUMENTS ({workflowDocuments.length})
+                              </div>
+                              <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                                {workflowDocuments.map((d) => (
+                                  <div
+                                    key={d.id}
+                                    style={{
+                                      fontSize: "0.78rem",
+                                      color: "var(--bb-ink-secondary)",
+                                      display: "flex",
+                                      gap: "0.45rem",
+                                      flexWrap: "wrap",
+                                      alignItems: "center",
+                                    }}
+                                  >
+                                    <span style={{ fontWeight: 600 }}>{d.title}</span>
+                                    <span className="bb-pill bb-pill-demo">
+                                      {d.documentRole} · {d.totalPages}p · {d.extractionStatus}
+                                    </span>
+                                    <span className="bb-mono" style={{ fontSize: "0.72rem" }}>
+                                      sha256:{d.documentHash.slice(0, 10)}
+                                    </span>
+                                    {d.securityFlags.length > 0 && (
+                                      <span className="bb-pill bb-pill-ask">
+                                        Flags: {d.securityFlags.join(", ")}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {workflowRequirements.length > 0 && (
+                            <div className="bb-table-wrap">
+                              <table className="bb-table">
+                                <thead>
+                                  <tr>
+                                    <th>Requirement</th>
+                                    <th>Evidence</th>
+                                    <th>Company Match</th>
+                                    <th>Recommended Action</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {workflowRequirements.map((req) => (
+                                    <tr key={req.id}>
+                                      <td style={{ fontSize: "0.8rem" }}>
+                                        <div style={{ fontWeight: 600 }}>
+                                          {req.category} ({req.mandatoryClassification})
+                                        </div>
+                                        <div>{req.originalRequirementText}</div>
+                                      </td>
+                                      <td style={{ fontSize: "0.78rem" }}>
+                                        <div>{req.evidenceVerificationStatus}</div>
+                                        {req.pageNumber && (
+                                          <div className="bb-mono">p.{req.pageNumber}</div>
+                                        )}
+                                      </td>
+                                      <td style={{ fontSize: "0.78rem" }}>
+                                        <span
+                                          className={
+                                            req.companyMatchingStatus === "matched" ||
+                                            req.companyMatchingStatus === "waived"
+                                              ? "bb-pill bb-pill-bid"
+                                              : req.companyMatchingStatus === "failed"
+                                                ? "bb-pill bb-pill-skip"
+                                                : "bb-pill bb-pill-ask"
+                                          }
+                                        >
+                                          {req.companyMatchingStatus}
+                                        </span>
+                                      </td>
+                                      <td style={{ fontSize: "0.78rem", color: "var(--bb-ink-secondary)" }}>
+                                        {req.missingInformation ? (
+                                          <div>
+                                            <strong>Gap:</strong> {req.missingInformation}
+                                          </div>
+                                        ) : null}
+                                        <div>{req.recommendedAction}</div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Distinct Match, Eligibility, and Win Probability Signals */}
                       <div

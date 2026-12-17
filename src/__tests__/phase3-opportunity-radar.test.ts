@@ -420,8 +420,8 @@ describe("Phase 3 — Opportunity Radar", () => {
         store.set(key, {
           id: String(params[0]),
           external_id: String(params[2]),
-          content_hash: String(params[27]),
-          is_expired: Boolean(params[16]),
+          content_hash: String(params[31]),
+          is_expired: Boolean(params[20]),
         });
         return [];
       }
@@ -693,10 +693,11 @@ describe("Phase 3 — Opportunity Radar", () => {
   });
 
   it("exports durable Inngest Radar sync functions cleanly", () => {
-    expect(inngestFunctions).toHaveLength(2);
+    expect(inngestFunctions).toHaveLength(3);
     expect(inngestFunctions.map((fn) => fn.id("bidsift"))).toEqual([
       "bidsift-radar-scheduled-sync",
       "bidsift-radar-sync-requested",
+      "bidsift-radar-analysis-requested",
     ]);
   });
 });

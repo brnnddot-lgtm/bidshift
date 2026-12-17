@@ -1,3 +1,8 @@
+import type {
+  NormalizedServiceCategory,
+  TaxonomyConfidence,
+} from "../intelligence/taxonomy";
+
 export type RadarSourceId = "world_bank" | "uk_contracts_finder";
 
 export type RadarSourceStatus = "healthy" | "degraded" | "error" | "never_synced";
@@ -42,6 +47,10 @@ export interface NormalizedDiscoveredOpportunity {
   buyerOrganization: string | null;
   description: string;
   serviceCategory: string | null;
+  normalizedServiceCategory?: NormalizedServiceCategory | null;
+  procurementMethod?: string | null;
+  taxonomyConfidence?: TaxonomyConfidence | null;
+  taxonomySignals?: string[];
   cpvCodes: string[];
   country: string | null;
   deliveryLocation: string | null;

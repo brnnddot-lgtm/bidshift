@@ -1,3 +1,4 @@
+import { classifyOpportunityTaxonomy } from "../../intelligence/taxonomy";
 import { RateLimitedHttpClient } from "../http-client";
 import {
   detectEligibilitySignals,
@@ -183,6 +184,28 @@ export function normalizeWorldBankNotice(
       .filter(Boolean)
       .join(" · ") || null;
 
+  const sourceMetadata: Record<string, unknown> = {
+    noticeType: raw.notice_type ?? null,
+    noticeStatus: raw.notice_status ?? null,
+    projectId: raw.project_id ?? null,
+    projectName: raw.project_name ?? null,
+    procurementGroup: raw.procurement_group ?? null,
+    procurementMethodCode: raw.procurement_method_code ?? null,
+    procurementMethodName: raw.procurement_method_name ?? null,
+    contactName: raw.contact_name ?? null,
+    contactPhone: raw.contact_phone_no ?? null,
+    contactAddress: raw.contact_address ?? null,
+  };
+
+  const taxonomy = classifyOpportunityTaxonomy({
+    sourceId: "world_bank",
+    title,
+    description,
+    serviceCategory,
+    cpvCodes: [],
+    sourceMetadata,
+  });
+
   return {
     sourceId: "world_bank",
     externalId,
@@ -191,6 +214,10 @@ export function normalizeWorldBankNotice(
     buyerOrganization: buyer,
     description,
     serviceCategory,
+    normalizedServiceCategory: taxonomy.normalizedServiceCategory,
+    procurementMethod: taxonomy.procurementMethod,
+    taxonomyConfidence: taxonomy.confidence,
+    taxonomySignals: taxonomy.signals,
     cpvCodes: [],
     country,
     deliveryLocation: country,
@@ -212,18 +239,7 @@ export function normalizeWorldBankNotice(
     submissionRoute: plainBody.toLowerCase().includes("email")
       ? "Email / Written submission (verify notice details)"
       : "Direct to borrower / agency contact",
-    sourceMetadata: {
-      noticeType: raw.notice_type ?? null,
-      noticeStatus: raw.notice_status ?? null,
-      projectId: raw.project_id ?? null,
-      projectName: raw.project_name ?? null,
-      procurementGroup: raw.procurement_group ?? null,
-      procurementMethodCode: raw.procurement_method_code ?? null,
-      procurementMethodName: raw.procurement_method_name ?? null,
-      contactName: raw.contact_name ?? null,
-      contactPhone: raw.contact_phone_no ?? null,
-      contactAddress: raw.contact_address ?? null,
-    },
+    sourceMetadata,
   };
 }
 

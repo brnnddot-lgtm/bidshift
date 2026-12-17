@@ -3,6 +3,11 @@ import { neon } from "@neondatabase/serverless";
 import { DatabaseConfigError, type QueryExecutor } from "../briefs-db";
 import type { CompanyProfileContext } from "../company-context";
 import type { CompanyWorkspaceBundle } from "../company-dna-types";
+import {
+  classifyOpportunityTaxonomy,
+  type NormalizedServiceCategory,
+  type TaxonomyConfidence,
+} from "../intelligence/taxonomy";
 import { matchOpportunityToCompany } from "./matching";
 import { computeOpportunityContentHash } from "./normalize";
 import type {
@@ -98,20 +103,51 @@ export function mapSourceRow(row: Record<string, unknown>): RadarSourceHealthRec
 export function mapDiscoveredOpportunityRow(
   row: Record<string, unknown>
 ): DiscoveredOpportunityRecord {
+  const sourceId = String(row.source_id) as RadarSourceId;
+  const title = String(row.title);
+  const description = String(row.description);
+  const serviceCategory = row.service_category ? String(row.service_category) : null;
+  const cpvCodes = parseJsonArray<string>(row.cpv_codes);
+  const sourceMetadata = parseJsonObject(row.source_metadata_json);
+
+  const fallbackTaxonomy =
+    row.normalized_service_category
+      ? null
+      : classifyOpportunityTaxonomy({
+          sourceId,
+          title,
+          description,
+          serviceCategory,
+          cpvCodes,
+          sourceMetadata,
+        });
+
   return {
     id: String(row.id),
-    sourceId: String(row.source_id) as RadarSourceId,
+    sourceId,
     externalId: String(row.external_id),
     externalReference: row.external_reference
       ? String(row.external_reference)
       : null,
-    title: String(row.title),
+    title,
     buyerOrganization: row.buyer_organization
       ? String(row.buyer_organization)
       : null,
-    description: String(row.description),
-    serviceCategory: row.service_category ? String(row.service_category) : null,
-    cpvCodes: parseJsonArray<string>(row.cpv_codes),
+    description,
+    serviceCategory,
+    normalizedServiceCategory: row.normalized_service_category
+      ? (String(row.normalized_service_category) as NormalizedServiceCategory)
+      : fallbackTaxonomy?.normalizedServiceCategory ?? "Other industries",
+    procurementMethod: row.procurement_method
+      ? String(row.procurement_method)
+      : fallbackTaxonomy?.procurementMethod ?? null,
+    taxonomyConfidence: row.taxonomy_confidence
+      ? (String(row.taxonomy_confidence) as TaxonomyConfidence)
+      : fallbackTaxonomy?.confidence ?? "low",
+    taxonomySignals: row.taxonomy_signals_json
+      ? parseJsonArray<string>(row.taxonomy_signals_json)
+      : fallbackTaxonomy?.signals ?? [],
+    cpvCodes,
     country: row.country ? String(row.country) : null,
     deliveryLocation: row.delivery_location
       ? String(row.delivery_location)
@@ -286,7 +322,8 @@ export async function upsertNormalizedOpportunities(
         await query(
           `INSERT INTO discovered_opportunities (
              id, source_id, external_id, external_reference, title, buyer_organization,
-             description, service_category, cpv_codes, country, delivery_location, language,
+             description, service_category, normalized_service_category, procurement_method,
+             taxonomy_confidence, taxonomy_signals_json, cpv_codes, country, delivery_location, language,
              published_at, submission_deadline_at, deadline_timezone, deadline_display,
              is_expired, contract_value_min, contract_value_max, contract_currency,
              eligibility_restrictions, international_eligible, notice_url, documents_json,
@@ -294,11 +331,12 @@ export async function upsertNormalizedOpportunities(
            )
            VALUES (
              $1, $2, $3, $4, $5, $6,
-             $7, $8, $9::jsonb, $10, $11, $12,
-             $13, $14, $15, $16,
+             $7, $8, $9, $10,
+             $11, $12::jsonb, $13::jsonb, $14, $15, $16,
              $17, $18, $19, $20,
-             $21::jsonb, $22, $23, $24::jsonb,
-             $25, $26, $27::jsonb, $28, NOW()
+             $21, $22, $23, $24,
+             $25::jsonb, $26, $27, $28::jsonb,
+             $29, $30, $31::jsonb, $32, NOW()
            )
            ON CONFLICT (source_id, external_id) DO UPDATE SET
              external_reference = EXCLUDED.external_reference,
@@ -306,6 +344,10 @@ export async function upsertNormalizedOpportunities(
              buyer_organization = EXCLUDED.buyer_organization,
              description = EXCLUDED.description,
              service_category = EXCLUDED.service_category,
+             normalized_service_category = EXCLUDED.normalized_service_category,
+             procurement_method = EXCLUDED.procurement_method,
+             taxonomy_confidence = EXCLUDED.taxonomy_confidence,
+             taxonomy_signals_json = EXCLUDED.taxonomy_signals_json,
              cpv_codes = EXCLUDED.cpv_codes,
              country = EXCLUDED.country,
              delivery_location = EXCLUDED.delivery_location,
@@ -337,6 +379,10 @@ export async function upsertNormalizedOpportunities(
             item.buyerOrganization,
             item.description,
             item.serviceCategory,
+            item.normalizedServiceCategory ?? null,
+            item.procurementMethod ?? null,
+            item.taxonomyConfidence ?? null,
+            JSON.stringify(item.taxonomySignals ?? []),
             JSON.stringify(item.cpvCodes),
             item.country,
             item.deliveryLocation,
@@ -678,6 +724,7 @@ export async function queryMatchedOpportunitiesForUser(
   facets: {
     countries: string[];
     services: string[];
+    normalizedCategories?: string[];
   };
 }> {
   const now = params.now ?? new Date();
@@ -706,8 +753,12 @@ export async function queryMatchedOpportunitiesForUser(
   }
 
   if (filters.service?.trim()) {
-    whereClauses.push(`LOWER(COALESCE(d.service_category, '')) LIKE $${idx++}`);
-    values.push(`%${filters.service.trim().toLowerCase()}%`);
+    const svc = filters.service.trim().toLowerCase();
+    whereClauses.push(
+      `(LOWER(COALESCE(d.normalized_service_category, '')) = $${idx} OR LOWER(COALESCE(d.service_category, '')) LIKE $${idx + 1})`
+    );
+    values.push(svc, `%${svc}%`);
+    idx += 2;
   }
 
   if (filters.search?.trim()) {
@@ -841,10 +892,14 @@ export async function queryMatchedOpportunitiesForUser(
 
   const countriesSet = new Set<string>();
   const servicesSet = new Set<string>();
+  const normalizedCategoriesSet = new Set<string>();
   for (const item of matched) {
     if (item.opportunity.country) countriesSet.add(item.opportunity.country);
     if (item.opportunity.serviceCategory) {
       servicesSet.add(item.opportunity.serviceCategory);
+    }
+    if (item.opportunity.normalizedServiceCategory) {
+      normalizedCategoriesSet.add(item.opportunity.normalizedServiceCategory);
     }
   }
 
@@ -862,6 +917,7 @@ export async function queryMatchedOpportunitiesForUser(
     facets: {
       countries: Array.from(countriesSet).sort().slice(0, 30),
       services: Array.from(servicesSet).sort().slice(0, 30),
+      normalizedCategories: Array.from(normalizedCategoriesSet).sort(),
     },
   };
 }

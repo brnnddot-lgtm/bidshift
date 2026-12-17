@@ -1,3 +1,4 @@
+import { classifyOpportunityTaxonomy } from "../../intelligence/taxonomy";
 import { RateLimitedHttpClient } from "../http-client";
 import {
   detectEligibilitySignals,
@@ -218,6 +219,27 @@ export function normalizeUkContractsFinderRelease(
   const publishedAt =
     tender.datePublished?.trim() || raw.date?.trim() || null;
 
+  const serviceCategory = Array.from(new Set(categories)).join(" · ") || null;
+  const cpvCodes = Array.from(cpvSet);
+  const sourceMetadata: Record<string, unknown> = {
+    ocid,
+    releaseId: raw.id ?? null,
+    tenderStatus: tender.status ?? null,
+    procurementMethod: tender.procurementMethod ?? null,
+    rawProcurementMethod: tender.procurementMethod ?? null,
+    procurementMethodDetails: tender.procurementMethodDetails ?? null,
+    smeSuitable: tender.suitability?.sme ?? null,
+    vcseSuitable: tender.suitability?.vcse ?? null,
+  };
+  const taxonomy = classifyOpportunityTaxonomy({
+    sourceId: "uk_contracts_finder",
+    title,
+    description,
+    serviceCategory,
+    cpvCodes,
+    sourceMetadata,
+  });
+
   return {
     sourceId: "uk_contracts_finder",
     externalId: ocid,
@@ -225,8 +247,12 @@ export function normalizeUkContractsFinderRelease(
     title,
     buyerOrganization: raw.buyer?.name?.trim() || null,
     description,
-    serviceCategory: Array.from(new Set(categories)).join(" · ") || null,
-    cpvCodes: Array.from(cpvSet),
+    serviceCategory,
+    normalizedServiceCategory: taxonomy.normalizedServiceCategory,
+    procurementMethod: taxonomy.procurementMethod,
+    taxonomyConfidence: taxonomy.confidence,
+    taxonomySignals: taxonomy.signals,
+    cpvCodes,
     country,
     deliveryLocation: location,
     language: "English",
@@ -246,15 +272,7 @@ export function normalizeUkContractsFinderRelease(
     submissionRoute:
       tender.procurementMethodDetails?.trim() ||
       "Buyer portal / Contracts Finder notice instructions",
-    sourceMetadata: {
-      ocid,
-      releaseId: raw.id ?? null,
-      tenderStatus: tender.status ?? null,
-      procurementMethod: tender.procurementMethod ?? null,
-      procurementMethodDetails: tender.procurementMethodDetails ?? null,
-      smeSuitable: tender.suitability?.sme ?? null,
-      vcseSuitable: tender.suitability?.vcse ?? null,
-    },
+    sourceMetadata,
   };
 }
 

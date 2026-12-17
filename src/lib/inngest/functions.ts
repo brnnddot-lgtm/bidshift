@@ -1,3 +1,4 @@
+import { runDurableAnalysisWorkflow } from "../intelligence/analyzer-workflow";
 import { listRadarSources } from "../radar/radar-db";
 import { syncSingleRadarSource } from "../radar/sync-service";
 import type { RadarSourceId } from "../radar/types";
@@ -99,4 +100,69 @@ export const radarSyncRequested = inngest.createFunction(
   }
 );
 
-export const inngestFunctions = [radarScheduledSync, radarSyncRequested];
+/**
+ * Durable multi-stage opportunity intelligence workflow (`radar/analysis.requested`).
+ * Handles document retrieval, native PDF/HTML extraction, OCR fallback hooks,
+ * prompt-injection-safe requirement extraction, verbatim evidence verification,
+ * Company DNA matching, budget caps, idempotency, retries, and user cancellation.
+ */
+export const radarAnalysisRequested = inngest.createFunction(
+  {
+    id: "radar-analysis-requested",
+    retries: 2,
+    idempotency: "event.data.idempotencyKey",
+    concurrency: [
+      { limit: 2, key: "event.data.userId" },
+      { limit: 1, key: "event.data.jobId" },
+    ],
+    cancelOn: [
+      {
+        event: "radar/analysis.cancel",
+        if: "async.data.jobId == event.data.jobId && async.data.userId == event.data.userId",
+      },
+    ],
+    triggers: [{ event: "radar/analysis.requested" }],
+  },
+  async ({ event, step }) => {
+    const data = (event.data ?? {}) as {
+      jobId?: string;
+      userId?: string;
+      opportunityId?: string;
+      forceRefresh?: boolean;
+    };
+
+    if (!data.jobId || !data.userId || !data.opportunityId) {
+      throw new Error(
+        "Missing required analysis workflow payload (jobId, userId, opportunityId)."
+      );
+    }
+
+    const completed = await runDurableAnalysisWorkflow(
+      {
+        jobId: data.jobId,
+        userId: data.userId,
+        opportunityId: data.opportunityId,
+        forceRefresh: Boolean(data.forceRefresh),
+      },
+      {
+        runStep: <T>(id: string, fn: () => Promise<T>) =>
+          step.run(id, fn) as Promise<T>,
+      }
+    );
+
+    return {
+      jobId: completed.id,
+      stage: completed.stage,
+      decisionRecommendation:
+        completed.analysisSummary?.decisionRecommendation ?? null,
+      cacheHit: completed.cacheHit,
+      estimatedCostUsd: completed.estimatedCostUsd,
+    };
+  }
+);
+
+export const inngestFunctions = [
+  radarScheduledSync,
+  radarSyncRequested,
+  radarAnalysisRequested,
+];

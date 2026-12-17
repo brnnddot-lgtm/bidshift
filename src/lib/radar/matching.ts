@@ -1,5 +1,6 @@
 import type { CompanyProfileContext } from "../company-context";
 import type { CompanyWorkspaceBundle } from "../company-dna-types";
+import { classifyOpportunityTaxonomy } from "../intelligence/taxonomy";
 import type {
   DiscoveredOpportunityRecord,
   EligibilityMatchStatus,
@@ -84,9 +85,21 @@ export function matchOpportunityToCompany(
     };
   }
 
+  const taxonomy =
+    opportunity.normalizedServiceCategory ??
+    classifyOpportunityTaxonomy({
+      sourceId: opportunity.sourceId,
+      title: opportunity.title,
+      description: opportunity.description,
+      serviceCategory: opportunity.serviceCategory,
+      cpvCodes: opportunity.cpvCodes,
+      sourceMetadata: opportunity.sourceMetadata,
+    }).normalizedServiceCategory;
+
   const oppCorpus = [
     opportunity.title,
     opportunity.description,
+    taxonomy,
     opportunity.serviceCategory ?? "",
     opportunity.country ?? "",
     opportunity.deliveryLocation ?? "",
@@ -111,8 +124,25 @@ export function matchOpportunityToCompany(
   const matchedSignals: string[] = [];
   const gapSignals: string[] = [];
 
-  // 1. Services & Skills (up to 45 pts)
+  // 1. Taxonomy, Services & Skills (up to 45 pts)
   let score = 10; // Base baseline for active company presence
+  const companyTaxonomyMatch = classifyOpportunityTaxonomy({
+    title: serviceCandidates.concat(skillCandidates).join(" "),
+    description: company.description ?? "",
+  }).normalizedServiceCategory;
+
+  if (taxonomy !== "Other industries" && taxonomy === companyTaxonomyMatch) {
+    score += 10;
+    matchedSignals.push(`Taxonomy alignment: ${taxonomy}`);
+  } else if (
+    taxonomy === "Other industries" &&
+    companyTaxonomyMatch !== "Other industries" &&
+    matchedServices.length === 0
+  ) {
+    score = Math.max(0, score - 8);
+    gapSignals.push("Classified as Other industries (outside core company taxonomy)");
+  }
+
   const servicePts = Math.min(28, matchedServices.length * 10);
   const skillPts = Math.min(17, matchedSkills.length * 6);
   score += servicePts + skillPts;
