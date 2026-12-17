@@ -86,6 +86,12 @@ export function mapSourceRow(row: Record<string, unknown>): RadarSourceHealthRec
     lastError: row.last_error ? String(row.last_error) : null,
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     totalSyncedCount: Number(row.total_synced_count ?? 0),
+    syncLockOwner: row.sync_lock_owner ? String(row.sync_lock_owner) : null,
+    syncLockExpiresAt: toIsoOrNull(row.sync_lock_expires_at),
+    syncFenceToken:
+      row.sync_fence_token !== undefined && row.sync_fence_token !== null
+        ? Number(row.sync_fence_token)
+        : 0,
   };
 }
 
@@ -379,25 +385,168 @@ export async function markExpiredDiscoveredOpportunities(
   return rows.length;
 }
 
+export class FenceLeaseLostError extends Error {
+  constructor(message = "Sync lock expired or was superseded by another worker.") {
+    super(message);
+    this.name = "FenceLeaseLostError";
+  }
+}
+
+export interface AcquiredSourceLease {
+  acquired: true;
+  source: RadarSourceHealthRecord;
+  lockOwner: string;
+  fenceToken: number;
+  expiresAt: string;
+}
+
+export interface ContendedSourceLease {
+  acquired: false;
+  heldByOwner: string | null;
+  expiresAt: string | null;
+}
+
+export async function recoverStaleSyncRunsForSource(
+  sourceId: RadarSourceId,
+  now: Date = new Date(),
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<number> {
+  const rows = await query(
+    `UPDATE radar_sync_runs r
+     SET status = 'failed',
+         error_message = 'Recovered stale running sync after lease expiration or worker interruption',
+         finished_at = $2
+     FROM radar_sources s
+     WHERE r.source_id = $1
+       AND s.id = r.source_id
+       AND r.status = 'running'
+       AND (
+         s.sync_lock_expires_at IS NULL
+         OR s.sync_lock_expires_at <= $2
+         OR (r.lock_owner IS NOT NULL AND s.sync_lock_owner IS DISTINCT FROM r.lock_owner)
+       )
+     RETURNING r.id`,
+    [sourceId, now.toISOString()]
+  );
+  return rows.length;
+}
+
+export async function acquireSourceSyncLease(
+  params: {
+    sourceId: RadarSourceId;
+    lockOwner: string;
+    leaseTtlMs?: number;
+    now?: Date;
+  },
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<AcquiredSourceLease | ContendedSourceLease> {
+  const now = params.now ?? new Date();
+  const leaseTtlMs = Math.max(5000, params.leaseTtlMs ?? 90_000);
+  const expiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
+
+  await recoverStaleSyncRunsForSource(params.sourceId, now, query);
+
+  const acquiredRows = await query(
+    `UPDATE radar_sources
+     SET sync_lock_owner = $2,
+         sync_lock_expires_at = $3,
+         sync_fence_token = sync_fence_token + 1,
+         updated_at = $4
+     WHERE id = $1
+       AND (sync_lock_expires_at IS NULL OR sync_lock_expires_at <= $4)
+     RETURNING *`,
+    [params.sourceId, params.lockOwner, expiresAt, now.toISOString()]
+  );
+
+  if (acquiredRows[0]) {
+    const source = mapSourceRow(acquiredRows[0]);
+    return {
+      acquired: true,
+      source,
+      lockOwner: params.lockOwner,
+      fenceToken: source.syncFenceToken ?? 1,
+      expiresAt,
+    };
+  }
+
+  const currentRows = await query(
+    `SELECT sync_lock_owner, sync_lock_expires_at FROM radar_sources WHERE id = $1 LIMIT 1`,
+    [params.sourceId]
+  );
+  return {
+    acquired: false,
+    heldByOwner: currentRows[0]?.sync_lock_owner
+      ? String(currentRows[0].sync_lock_owner)
+      : null,
+    expiresAt: toIsoOrNull(currentRows[0]?.sync_lock_expires_at),
+  };
+}
+
+export async function renewSourceSyncLease(
+  params: {
+    sourceId: RadarSourceId;
+    lockOwner: string;
+    fenceToken: number;
+    leaseTtlMs?: number;
+    now?: Date;
+  },
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<boolean> {
+  const now = params.now ?? new Date();
+  const leaseTtlMs = Math.max(5000, params.leaseTtlMs ?? 90_000);
+  const nextExpiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
+
+  const rows = await query(
+    `UPDATE radar_sources
+     SET sync_lock_expires_at = $4,
+         updated_at = $5
+     WHERE id = $1
+       AND sync_lock_owner = $2
+       AND sync_fence_token = $3
+       AND sync_lock_expires_at > $5
+     RETURNING id`,
+    [
+      params.sourceId,
+      params.lockOwner,
+      params.fenceToken,
+      nextExpiresAt,
+      now.toISOString(),
+    ]
+  );
+  return rows.length > 0;
+}
+
 export async function startSyncRunRecord(
   sourceId: RadarSourceId,
   triggeredByUserId: string | null,
   triggerType: RadarSyncTriggerType,
-  query: QueryExecutor = getDefaultQueryExecutor()
+  query: QueryExecutor = getDefaultQueryExecutor(),
+  lockInfo?: { lockOwner: string; fenceToken: number }
 ): Promise<string> {
   const id = `sync_${crypto.randomUUID()}`;
   await query(
-    `INSERT INTO radar_sync_runs (id, source_id, triggered_by_user_id, trigger_type, status)
-     VALUES ($1, $2, $3, $4, 'running')`,
-    [id, sourceId, triggeredByUserId, triggerType]
+    `INSERT INTO radar_sync_runs (
+       id, source_id, triggered_by_user_id, trigger_type, status, lock_owner, fence_token
+     )
+     VALUES ($1, $2, $3, $4, 'running', $5, $6)`,
+    [
+      id,
+      sourceId,
+      triggeredByUserId,
+      triggerType,
+      lockInfo?.lockOwner ?? null,
+      lockInfo?.fenceToken ?? null,
+    ]
   );
   return id;
 }
 
-export async function finishSyncRunRecord(
+export async function finishSyncRunFenced(
   params: {
     runId: string;
     sourceId: RadarSourceId;
+    lockOwner: string;
+    fenceToken: number;
     status: "completed" | "partial" | "failed";
     fetchedCount: number;
     insertedCount: number;
@@ -406,9 +555,75 @@ export async function finishSyncRunRecord(
     duplicateCount: number;
     cursorState?: Record<string, unknown>;
     errorMessage?: string | null;
+    now?: Date;
   },
   query: QueryExecutor = getDefaultQueryExecutor()
-): Promise<void> {
+): Promise<{ committed: boolean }> {
+  const nowIso = (params.now ?? new Date()).toISOString();
+  let committed = false;
+
+  if (params.status === "failed") {
+    // Only release lock & mark error if we still hold (lockOwner, fenceToken); preserve committed cursor_state!
+    const updatedSource = await query(
+      `UPDATE radar_sources
+       SET last_synced_at = $4,
+           last_status = CASE WHEN consecutive_failures >= 1 THEN 'error' ELSE 'degraded' END,
+           last_error = $5,
+           consecutive_failures = consecutive_failures + 1,
+           sync_lock_owner = NULL,
+           sync_lock_expires_at = NULL,
+           updated_at = $4
+       WHERE id = $1
+         AND sync_lock_owner = $2
+         AND sync_fence_token = $3
+       RETURNING id`,
+      [
+        params.sourceId,
+        params.lockOwner,
+        params.fenceToken,
+        nowIso,
+        params.errorMessage ?? "Sync failed",
+      ]
+    );
+    committed = updatedSource.length > 0;
+  } else {
+    // Fenced cursor + health commit: ONLY advances cursor_state & clears lock when (lockOwner, fenceToken) match!
+    const updatedSource = await query(
+      `UPDATE radar_sources
+       SET last_synced_at = $4,
+           last_success_at = $4,
+           last_status = 'healthy',
+           last_error = NULL,
+           consecutive_failures = 0,
+           cursor_state = COALESCE($5::jsonb, cursor_state),
+           total_synced_count = (
+             SELECT COUNT(*)::int FROM discovered_opportunities WHERE source_id = $1
+           ),
+           sync_lock_owner = NULL,
+           sync_lock_expires_at = NULL,
+           updated_at = $4
+       WHERE id = $1
+         AND sync_lock_owner = $2
+         AND sync_fence_token = $3
+       RETURNING id`,
+      [
+        params.sourceId,
+        params.lockOwner,
+        params.fenceToken,
+        nowIso,
+        params.cursorState ? JSON.stringify(params.cursorState) : null,
+      ]
+    );
+    committed = updatedSource.length > 0;
+  }
+
+  const finalStatus =
+    params.status !== "failed" && !committed ? "failed" : params.status;
+  const finalErr =
+    params.status !== "failed" && !committed
+      ? "Fence token rejected: lease expired before cursor commit"
+      : (params.errorMessage ?? null);
+
   await query(
     `UPDATE radar_sync_runs
      SET status = $2,
@@ -422,47 +637,17 @@ export async function finishSyncRunRecord(
      WHERE id = $1`,
     [
       params.runId,
-      params.status,
+      finalStatus,
       params.fetchedCount,
       params.insertedCount,
       params.updatedCount,
       params.expiredCount,
       params.duplicateCount,
-      params.errorMessage ?? null,
+      finalErr,
     ]
   );
 
-  if (params.status === "failed") {
-    await query(
-      `UPDATE radar_sources
-       SET last_synced_at = NOW(),
-           last_status = CASE WHEN consecutive_failures >= 1 THEN 'error' ELSE 'degraded' END,
-           last_error = $2,
-           consecutive_failures = consecutive_failures + 1,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [params.sourceId, params.errorMessage ?? "Sync failed"]
-    );
-  } else {
-    await query(
-      `UPDATE radar_sources
-       SET last_synced_at = NOW(),
-           last_success_at = NOW(),
-           last_status = 'healthy',
-           last_error = NULL,
-           consecutive_failures = 0,
-           cursor_state = COALESCE($2::jsonb, cursor_state),
-           total_synced_count = (
-             SELECT COUNT(*)::int FROM discovered_opportunities WHERE source_id = $1
-           ),
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        params.sourceId,
-        params.cursorState ? JSON.stringify(params.cursorState) : null,
-      ]
-    );
-  }
+  return { committed };
 }
 
 export async function getDiscoveredOpportunityById(

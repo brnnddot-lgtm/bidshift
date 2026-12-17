@@ -7,6 +7,7 @@ import {
 } from "../briefs-db";
 import { buildCompanyProfileContextFromBundle } from "../company-context";
 import { getCompanyWorkspaceBundle } from "../company-db";
+import { inngest } from "../inngest/client";
 import { UnauthorizedError, requireUserId } from "../server-auth";
 import { SOURCE_FEASIBILITY_CATALOG } from "./adapters";
 import {
@@ -44,6 +45,10 @@ export interface RadarHandlerDeps {
   getSavedBrief?: typeof getSavedBriefForUser;
   recordUsage?: typeof recordAiUsageEvent;
   linkWorkspace?: typeof linkOpportunityToWorkspaceForUser;
+  sendInngestEvent?: (payload: {
+    name: string;
+    data: Record<string, unknown>;
+  }) => Promise<{ ids: string[] }>;
   now?: Date;
 }
 
@@ -213,6 +218,7 @@ export async function handlePostRadarSync(
     const userId = await requireUserId(deps.getAuth);
     const body = (await request.json().catch(() => ({}))) as {
       sourceId?: string;
+      mode?: "direct" | "event";
       maxPages?: number;
       pageSize?: number;
     };
@@ -230,6 +236,27 @@ export async function handlePostRadarSync(
       typeof body.pageSize === "number" && body.pageSize >= 5 && body.pageSize <= 50
         ? Math.trunc(body.pageSize)
         : 25;
+
+    if (body.mode === "event") {
+      const sendFn =
+        deps.sendInngestEvent ??
+        ((payload: { name: string; data: Record<string, unknown> }) =>
+          inngest.send(payload));
+      const dispatched = await sendFn({
+        name: "radar/sync.requested",
+        data: {
+          sourceId: sourceId ?? null,
+          triggeredByUserId: userId,
+          maxPages,
+          pageSize,
+        },
+      });
+      return NextResponse.json({
+        ok: true,
+        dispatchedVia: "inngest_event",
+        eventIds: dispatched.ids,
+      });
+    }
 
     const syncFn = deps.syncAll ?? syncAllEnabledRadarSources;
     const outcomes = await syncFn(

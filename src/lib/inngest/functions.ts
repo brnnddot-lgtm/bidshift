@@ -5,11 +5,14 @@ import { inngest } from "./client";
 
 /**
  * Durable 6-hour scheduled synchronization for all enabled Opportunity Radar
- * adapters. Each source executes in its own isolated retriable Inngest step.
+ * adapters. Serialized with `concurrency: 1` and guarded inside `syncSingleRadarSource`
+ * by an atomic per-source PostgreSQL lease lock + fencing token.
  */
 export const radarScheduledSync = inngest.createFunction(
   {
     id: "radar-scheduled-sync",
+    retries: 2,
+    concurrency: [{ limit: 1 }],
     triggers: [{ cron: "0 */6 * * *" }],
   },
   async ({ step }) => {
@@ -40,10 +43,20 @@ export const radarScheduledSync = inngest.createFunction(
 
 /**
  * Event-triggered durable Radar sync (`radar/sync.requested`).
+ * Uses per-source CEL concurrency key so same-source events serialize at the
+ * Inngest queue layer in addition to atomic PostgreSQL lease locking.
  */
 export const radarSyncRequested = inngest.createFunction(
   {
     id: "radar-sync-requested",
+    retries: 2,
+    concurrency: [
+      {
+        limit: 1,
+        key: 'has(event.data.sourceId) ? event.data.sourceId : "all"',
+      },
+      { limit: 1 },
+    ],
     triggers: [{ event: "radar/sync.requested" }],
   },
   async ({ event, step }) => {
@@ -71,7 +84,7 @@ export const radarSyncRequested = inngest.createFunction(
       const outcome = await step.run(`sync-source-${source.id}`, async () =>
         syncSingleRadarSource(source, {
           triggeredByUserId: payload.triggeredByUserId ?? null,
-          triggerType: "manual",
+          triggerType: "event",
           maxPages: payload.maxPages ?? 1,
           pageSize: payload.pageSize ?? 25,
         })

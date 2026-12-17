@@ -2,7 +2,7 @@ export type RadarSourceId = "world_bank" | "uk_contracts_finder";
 
 export type RadarSourceStatus = "healthy" | "degraded" | "error" | "never_synced";
 
-export type RadarSyncTriggerType = "manual" | "cron" | "seed";
+export type RadarSyncTriggerType = "manual" | "cron" | "event" | "seed";
 
 export type EligibilityMatchStatus =
   | "likely_eligible"
@@ -115,6 +115,9 @@ export interface RadarSourceHealthRecord {
   lastError: string | null;
   consecutiveFailures: number;
   totalSyncedCount: number;
+  syncLockOwner?: string | null;
+  syncLockExpiresAt?: string | null;
+  syncFenceToken?: number;
 }
 
 export interface RadarSyncRunRecord {
@@ -122,13 +125,15 @@ export interface RadarSyncRunRecord {
   sourceId: RadarSourceId;
   triggeredByUserId: string | null;
   triggerType: RadarSyncTriggerType;
-  status: "running" | "completed" | "partial" | "failed";
+  status: "running" | "completed" | "partial" | "failed" | "skipped_locked";
   fetchedCount: number;
   insertedCount: number;
   updatedCount: number;
   expiredCount: number;
   duplicateCount: number;
   errorMessage: string | null;
+  lockOwner?: string | null;
+  fenceToken?: number | null;
   startedAt: string;
   finishedAt: string | null;
 }
@@ -139,6 +144,7 @@ export interface SourceFetchContext {
   maxPages: number;
   pageSize?: number;
   now: Date;
+  onPageCheckpoint?: (pageIndex: number) => Promise<void>;
 }
 
 export interface SourceFetchPageResult {

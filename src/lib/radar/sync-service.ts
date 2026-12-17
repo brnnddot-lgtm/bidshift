@@ -1,9 +1,13 @@
+import crypto from "node:crypto";
 import type { QueryExecutor } from "../briefs-db";
 import { getRadarAdapter } from "./adapters";
 import {
-  finishSyncRunRecord,
+  acquireSourceSyncLease,
+  FenceLeaseLostError,
+  finishSyncRunFenced,
   listRadarSources,
   markExpiredDiscoveredOpportunities,
+  renewSourceSyncLease,
   startSyncRunRecord,
   upsertNormalizedOpportunities,
 } from "./radar-db";
@@ -16,13 +20,14 @@ import type {
 
 export interface SyncSourceOutcome {
   sourceId: RadarSourceId;
-  runId: string;
-  status: "completed" | "failed";
+  runId: string | null;
+  status: "completed" | "failed" | "skipped_locked";
   fetchedCount: number;
   insertedCount: number;
   updatedCount: number;
   duplicateCount: number;
   expiredCount: number;
+  fenceToken: number | null;
   errorMessage: string | null;
 }
 
@@ -30,6 +35,8 @@ export interface SyncDeps {
   query?: QueryExecutor;
   getAdapter?: (sourceId: RadarSourceId) => RadarAdapter;
   now?: Date;
+  leaseTtlMs?: number;
+  lockOwner?: string;
 }
 
 export async function syncSingleRadarSource(
@@ -43,23 +50,91 @@ export async function syncSingleRadarSource(
   deps: SyncDeps = {}
 ): Promise<SyncSourceOutcome> {
   const now = deps.now ?? new Date();
-  const resolveAdapter = deps.getAdapter ?? getRadarAdapter;
-  const runId = await startSyncRunRecord(
-    source.id,
-    opts.triggeredByUserId,
-    opts.triggerType,
+  const leaseTtlMs = Math.max(5000, deps.leaseTtlMs ?? 90_000);
+  const lockOwner = deps.lockOwner ?? `wrk_${crypto.randomUUID()}`;
+
+  const lease = await acquireSourceSyncLease(
+    {
+      sourceId: source.id,
+      lockOwner,
+      leaseTtlMs,
+      now,
+    },
     deps.query
   );
 
+  if (!lease.acquired) {
+    return {
+      sourceId: source.id,
+      runId: null,
+      status: "skipped_locked",
+      fetchedCount: 0,
+      insertedCount: 0,
+      updatedCount: 0,
+      duplicateCount: 0,
+      expiredCount: 0,
+      fenceToken: null,
+      errorMessage: lease.expiresAt
+        ? `Sync already in progress by another worker (lease active until ${lease.expiresAt})`
+        : "Sync already in progress by another worker",
+    };
+  }
+
+  // Always read cursorState and lastSuccessAt from the authoritative locked row
+  const activeSource = lease.source;
+  const runId = await startSyncRunRecord(
+    activeSource.id,
+    opts.triggeredByUserId,
+    opts.triggerType,
+    deps.query,
+    { lockOwner: lease.lockOwner, fenceToken: lease.fenceToken }
+  );
+
+  const resolveAdapter = deps.getAdapter ?? getRadarAdapter;
+
   try {
-    const adapter = resolveAdapter(source.id);
+    const adapter = resolveAdapter(activeSource.id);
     const batch = await adapter.fetchBatch({
-      cursorState: source.cursorState,
-      lastSuccessAt: source.lastSuccessAt,
-      maxPages: opts.maxPages ?? source.maxPagesPerRun ?? 2,
+      cursorState: activeSource.cursorState,
+      lastSuccessAt: activeSource.lastSuccessAt,
+      maxPages: opts.maxPages ?? activeSource.maxPagesPerRun ?? 2,
       pageSize: opts.pageSize ?? 25,
       now,
+      onPageCheckpoint: async () => {
+        const renewed = await renewSourceSyncLease(
+          {
+            sourceId: activeSource.id,
+            lockOwner: lease.lockOwner,
+            fenceToken: lease.fenceToken,
+            leaseTtlMs,
+            now: new Date(),
+          },
+          deps.query
+        );
+        if (!renewed) {
+          throw new FenceLeaseLostError(
+            `Sync lease (${lease.lockOwner} / fence=${lease.fenceToken}) lost before next page fetch`
+          );
+        }
+      },
     });
+
+    // Renew lease once more right before committing DB batch
+    const renewedBeforeCommit = await renewSourceSyncLease(
+      {
+        sourceId: activeSource.id,
+        lockOwner: lease.lockOwner,
+        fenceToken: lease.fenceToken,
+        leaseTtlMs,
+        now: new Date(),
+      },
+      deps.query
+    );
+    if (!renewedBeforeCommit) {
+      throw new FenceLeaseLostError(
+        `Sync lease (${lease.lockOwner} / fence=${lease.fenceToken}) expired before DB upsert`
+      );
+    }
 
     const upsertRes = await upsertNormalizedOpportunities(
       batch.items,
@@ -70,10 +145,12 @@ export async function syncSingleRadarSource(
       deps.query
     );
 
-    await finishSyncRunRecord(
+    const { committed } = await finishSyncRunFenced(
       {
         runId,
-        sourceId: source.id,
+        sourceId: activeSource.id,
+        lockOwner: lease.lockOwner,
+        fenceToken: lease.fenceToken,
         status: "completed",
         fetchedCount: batch.items.length,
         insertedCount: upsertRes.insertedCount,
@@ -81,12 +158,28 @@ export async function syncSingleRadarSource(
         expiredCount,
         duplicateCount: upsertRes.duplicateCount,
         cursorState: batch.nextCursorState,
+        now,
       },
       deps.query
     );
 
+    if (!committed) {
+      return {
+        sourceId: activeSource.id,
+        runId,
+        status: "failed",
+        fetchedCount: batch.items.length,
+        insertedCount: 0,
+        updatedCount: 0,
+        duplicateCount: 0,
+        expiredCount: 0,
+        fenceToken: lease.fenceToken,
+        errorMessage: "Fence token rejected: lease expired before cursor commit",
+      };
+    }
+
     return {
-      sourceId: source.id,
+      sourceId: activeSource.id,
       runId,
       status: "completed",
       fetchedCount: batch.items.length,
@@ -94,15 +187,18 @@ export async function syncSingleRadarSource(
       updatedCount: upsertRes.updatedCount,
       duplicateCount: upsertRes.duplicateCount,
       expiredCount,
+      fenceToken: lease.fenceToken,
       errorMessage: null,
     };
   } catch (err) {
     const errorMessage =
       err instanceof Error ? err.message : "Unknown source synchronization error";
-    await finishSyncRunRecord(
+    await finishSyncRunFenced(
       {
         runId,
-        sourceId: source.id,
+        sourceId: activeSource.id,
+        lockOwner: lease.lockOwner,
+        fenceToken: lease.fenceToken,
         status: "failed",
         fetchedCount: 0,
         insertedCount: 0,
@@ -110,12 +206,13 @@ export async function syncSingleRadarSource(
         expiredCount: 0,
         duplicateCount: 0,
         errorMessage,
+        now,
       },
       deps.query
     );
 
     return {
-      sourceId: source.id,
+      sourceId: activeSource.id,
       runId,
       status: "failed",
       fetchedCount: 0,
@@ -123,6 +220,7 @@ export async function syncSingleRadarSource(
       updatedCount: 0,
       duplicateCount: 0,
       expiredCount: 0,
+      fenceToken: lease.fenceToken,
       errorMessage,
     };
   }

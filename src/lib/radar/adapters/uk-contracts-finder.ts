@@ -282,16 +282,36 @@ export function createUkContractsFinderAdapter(
         : ctx.now.getTime() - 14 * 86400_000;
       const publishedFrom = new Date(lookbackMs).toISOString().slice(0, 19);
 
-      let nextUrl =
-        typeof ctx.cursorState.nextUrl === "string" &&
-        validateExternalHttpUrl(ctx.cursorState.nextUrl)
-          ? ctx.cursorState.nextUrl
-          : `${UK_CF_OCDS_ENDPOINT}?stages=tender&publishedFrom=${encodeURIComponent(
-              publishedFrom
-            )}&limit=${limit}`;
+      const fallbackUrl = `${UK_CF_OCDS_ENDPOINT}?stages=tender&publishedFrom=${encodeURIComponent(
+        publishedFrom
+      )}&limit=${limit}`;
+
+      const rawCursorUrl =
+        typeof ctx.cursorState.nextUrl === "string"
+          ? validateExternalHttpUrl(ctx.cursorState.nextUrl)
+          : null;
+      const usingStoredCursor = Boolean(
+        rawCursorUrl && new URL(rawCursorUrl).hostname === "www.contractsfinder.service.gov.uk"
+      );
+
+      let nextUrl = usingStoredCursor && rawCursorUrl ? rawCursorUrl : fallbackUrl;
 
       for (let i = 0; i < maxPages; i++) {
-        const pkg = await httpClient.getJson<RawUkOcdsPackageResponse>(nextUrl);
+        if (i > 0 && ctx.onPageCheckpoint) {
+          await ctx.onPageCheckpoint(i);
+        }
+        let pkg: RawUkOcdsPackageResponse;
+        try {
+          pkg = await httpClient.getJson<RawUkOcdsPackageResponse>(nextUrl);
+        } catch (err) {
+          if (i === 0 && usingStoredCursor && nextUrl !== fallbackUrl) {
+            // Reset cleanly if upstream cursor token expired rather than failing permanently
+            nextUrl = fallbackUrl;
+            pkg = await httpClient.getJson<RawUkOcdsPackageResponse>(nextUrl);
+          } else {
+            throw err;
+          }
+        }
         pagesFetched++;
 
         const releases = Array.isArray(pkg.releases) ? pkg.releases : [];

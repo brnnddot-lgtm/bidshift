@@ -363,9 +363,47 @@ describe("Phase 3 — Opportunity Radar", () => {
   it("synchronizes source notices with deduplication, updates on hash change, and expired marking", async () => {
     const store = new Map<string, { id: string; external_id: string; content_hash: string; is_expired: boolean }>();
     let runsUpdated: unknown[] = [];
+    let lockOwner: string | null = null;
+    let lockExpiresAt: string | null = null;
+    let fenceToken = 0;
+    let cursorState: Record<string, unknown> = {};
 
     const mockQuery: QueryExecutor = async (rawSql, params = []) => {
       const sql = rawSql.replace(/\s+/g, " ");
+      if (sql.includes("UPDATE radar_sync_runs r SET status = 'failed'")) return [];
+      if (sql.includes("UPDATE radar_sources SET sync_lock_owner = $2")) {
+        const nowStr = String(params[3]);
+        if (!lockExpiresAt || lockExpiresAt <= nowStr) {
+          lockOwner = String(params[1]);
+          lockExpiresAt = String(params[2]);
+          fenceToken += 1;
+          return [
+            {
+              id: "uk_contracts_finder",
+              name: "UK Contracts Finder",
+              adapter_kind: "uk_contracts_finder_ocds",
+              base_url: "https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search",
+              auth_mode: "none",
+              enabled: true,
+              sync_interval_minutes: 360,
+              rate_limit_ms: 400,
+              max_pages_per_run: 2,
+              cursor_state: cursorState,
+              sync_lock_owner: lockOwner,
+              sync_lock_expires_at: lockExpiresAt,
+              sync_fence_token: fenceToken,
+            },
+          ];
+        }
+        return [];
+      }
+      if (sql.includes("UPDATE radar_sources SET sync_lock_expires_at = $4")) {
+        if (lockOwner === params[1] && fenceToken === Number(params[2])) {
+          lockExpiresAt = String(params[3]);
+          return [{ id: "uk_contracts_finder" }];
+        }
+        return [];
+      }
       if (sql.includes("INSERT INTO radar_sync_runs")) return [];
       if (sql.includes("SELECT id, external_id, content_hash, is_expired FROM discovered_opportunities")) {
         const src = String(params[0]);
@@ -390,11 +428,19 @@ describe("Phase 3 — Opportunity Radar", () => {
       if (sql.includes("SET is_expired = TRUE")) {
         return [{ id: "opp_expired_1" }];
       }
-      if (sql.includes("UPDATE radar_sync_runs")) {
+      if (sql.includes("UPDATE radar_sources SET last_synced_at = $4")) {
+        if (lockOwner === params[1] && fenceToken === Number(params[2])) {
+          if (params[4]) cursorState = JSON.parse(String(params[4]));
+          lockOwner = null;
+          lockExpiresAt = null;
+          return [{ id: "uk_contracts_finder" }];
+        }
+        return [];
+      }
+      if (sql.includes("UPDATE radar_sync_runs SET status = $2")) {
         runsUpdated = params;
         return [];
       }
-      if (sql.includes("UPDATE radar_sources")) return [];
       return [];
     };
 

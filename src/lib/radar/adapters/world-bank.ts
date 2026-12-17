@@ -241,10 +241,13 @@ export function createWorldBankAdapter(
     async fetchBatch(ctx: SourceFetchContext): Promise<SourceFetchPageResult> {
       const pageSize = Math.min(Math.max(ctx.pageSize ?? 25, 1), 50);
       const maxPages = Math.min(Math.max(ctx.maxPages, 1), 4);
+      const rawOffset = ctx.cursorState.nextOffset;
       const startOffset =
-        typeof ctx.cursorState.nextOffset === "number" &&
-        Number.isFinite(ctx.cursorState.nextOffset)
-          ? ctx.cursorState.nextOffset
+        typeof rawOffset === "number" &&
+        Number.isInteger(rawOffset) &&
+        rawOffset >= 0 &&
+        rawOffset < 150
+          ? rawOffset
           : 0;
 
       const items: NormalizedDiscoveredOpportunity[] = [];
@@ -252,6 +255,9 @@ export function createWorldBankAdapter(
       let offset = startOffset;
 
       for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+        if (pageIndex > 0 && ctx.onPageCheckpoint) {
+          await ctx.onPageCheckpoint(pageIndex);
+        }
         const params = new URLSearchParams({
           format: "json",
           rows: String(pageSize),
