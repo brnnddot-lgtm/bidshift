@@ -469,6 +469,15 @@ function createInMemoryWorkflowStore() {
       return [j];
     }
 
+    if (s.startsWith("UPDATE analysis_jobs") && s.includes("SET provider_model = $3")) {
+      const j = jobs.get(String(params[0]));
+      if (!j || j.user_id !== params[1]) return [];
+      j.provider_model = params[2];
+      j.estimated_cost_usd = params[3];
+      j.raw_candidates_json = JSON.parse(String(params[4]));
+      return [j];
+    }
+
     if (s.startsWith("UPDATE analysis_jobs")) {
       const j = jobs.get(String(params[0]));
       if (!j || j.user_id !== params[1]) return [];
@@ -596,6 +605,19 @@ function createInMemoryWorkflowStore() {
       return [];
     }
 
+    if (s.startsWith("UPDATE ai_usage_logs") && s.includes("SET status = 'completed'")) {
+      const resId = String(params[0]);
+      const uid = String(params[1]);
+      const found = usageLogs.find((l) => l.id === resId && l.user_id === uid);
+      if (found) {
+        found.status = "completed";
+        found.prompt_tokens = params[2];
+        found.completion_tokens = params[3];
+        found.estimated_cost_usd = params[4];
+      }
+      return [];
+    }
+
     if (s.startsWith("UPDATE ai_usage_logs")) {
       const resId = String(params[0]);
       const uid = String(params[1]);
@@ -608,6 +630,19 @@ function createInMemoryWorkflowStore() {
         found.estimated_cost_usd = params[6];
       }
       return [];
+    }
+
+    if (s.includes("FROM ai_usage_logs") && s.includes("AND status = 'completed'")) {
+      const jid = String(params[0]);
+      const uid = String(params[1]);
+      const found = usageLogs.find(
+        (l) =>
+          l.job_id === jid &&
+          l.user_id === uid &&
+          !l.cache_hit &&
+          l.status === "completed"
+      );
+      return found ? [found] : [];
     }
 
     if (s.includes("FROM ai_usage_logs")) {

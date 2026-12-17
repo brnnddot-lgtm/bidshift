@@ -7,6 +7,7 @@ import {
   finishSyncRunFenced,
   listRadarSources,
   markExpiredDiscoveredOpportunities,
+  reconcileCrossRevisionDuplicates,
   renewSourceSyncLease,
   startSyncRunRecord,
   upsertNormalizedOpportunities,
@@ -144,6 +145,7 @@ export async function syncSingleRadarSource(
       now,
       deps.query
     );
+    await reconcileCrossRevisionDuplicates(deps.query);
 
     const { committed } = await finishSyncRunFenced(
       {

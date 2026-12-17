@@ -249,6 +249,31 @@ export function matchOpportunityToCompany(
     gapSignals.push("Delivery capacity not specified on Company Profile");
   }
 
+  const scopeType =
+    opportunity.procurementScopeType ??
+    classifyOpportunityTaxonomy({
+      sourceId: opportunity.sourceId,
+      title: opportunity.title,
+      description: opportunity.description,
+      serviceCategory: opportunity.serviceCategory,
+      cpvCodes: opportunity.cpvCodes,
+      sourceMetadata: opportunity.sourceMetadata,
+    }).procurementScopeType;
+
+  if (scopeType === "individual_consultant") {
+    score = Math.max(0, score - 15);
+    gapSignals.push(
+      "Individual Consultant Selection (INDV): buyer evaluates an individual specialist rather than a company"
+    );
+  } else if (scopeType === "software_license" || scopeType === "hardware_purchase") {
+    score = Math.max(0, score - 12);
+    gapSignals.push(
+      scopeType === "software_license"
+        ? "Software license/reseller procurement (outside custom software engineering)"
+        : "Physical hardware/equipment purchase (outside digital/software services)"
+    );
+  }
+
   const relevanceScore = Math.max(0, Math.min(100, Math.round(score)));
   const relevanceTier: "high" | "moderate" | "low" =
     relevanceScore >= 65 ? "high" : relevanceScore >= 40 ? "moderate" : "low";
@@ -262,6 +287,10 @@ export function matchOpportunityToCompany(
     eligibilityStatus = "likely_ineligible";
     eligibilitySummary = "Submission deadline has already passed.";
     gapSignals.unshift("Deadline expired");
+  } else if (scopeType === "individual_consultant") {
+    eligibilityStatus = "likely_ineligible";
+    eligibilitySummary =
+      "Restricted to an Individual Consultant (INDV); corporate firms are typically ineligible to substitute firm track record.";
   } else if (opportunity.internationalEligible === false && !sameCountry) {
     eligibilityStatus = "likely_ineligible";
     eligibilitySummary = `Restricted to domestic/local bidders (${opportunity.country ?? "buyer jurisdiction"}), while company registration is ${companyCountry ?? "outside buyer country"}.`;

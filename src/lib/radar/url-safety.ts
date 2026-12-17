@@ -1,5 +1,7 @@
 import dns from "node:dns/promises";
+import https from "node:https";
 import net from "node:net";
+import zlib from "node:zlib";
 
 const BLOCKED_HOSTS = new Set([
   "localhost",
@@ -32,7 +34,12 @@ function isPrivateOrReservedIpv6(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!clean.includes(":")) return false;
   if (clean === "::1" || clean === "::") return true;
-  if (clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("ff")) {
+  if (
+    clean.startsWith("fe80:") ||
+    clean.startsWith("fc") ||
+    clean.startsWith("fd") ||
+    clean.startsWith("ff")
+  ) {
     return true;
   }
   // Check IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1 or ::ffff:7f00:1
@@ -87,18 +94,19 @@ export type DnsLookupFn = (
 const defaultDnsLookup: DnsLookupFn = async (hostname: string) =>
   dns.lookup(hostname, { all: true, verbatim: true });
 
-export async function assertSafeResolvedPublicAddress(
+export async function resolveAndAssertSafePublicAddresses(
   hostname: string,
   lookupImpl: DnsLookupFn = defaultDnsLookup
-): Promise<void> {
+): Promise<Array<{ address: string; family: 4 | 6 }>> {
   const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (net.isIP(clean)) {
+  const literalFamily = net.isIP(clean);
+  if (literalFamily === 4 || literalFamily === 6) {
     if (isPrivateOrReservedIp(clean)) {
       throw new ExternalUrlValidationError(
         `Blocked private or reserved IP address: ${clean}`
       );
     }
-    return;
+    return [{ address: clean, family: literalFamily }];
   }
 
   let records: Array<{ address: string; family: number }>;
@@ -116,19 +124,39 @@ export async function assertSafeResolvedPublicAddress(
     );
   }
 
+  const verified: Array<{ address: string; family: 4 | 6 }> = [];
   for (const record of records) {
     if (isPrivateOrReservedIp(record.address)) {
       throw new ExternalUrlValidationError(
         `Blocked DNS rebinding / private target IP (${record.address}) for host '${clean}'.`
       );
     }
+    const fam =
+      record.family === 6 || net.isIPv6(record.address) ? 6 : 4;
+    verified.push({ address: record.address, family: fam });
   }
+  return verified;
+}
+
+export async function assertSafeResolvedPublicAddress(
+  hostname: string,
+  lookupImpl: DnsLookupFn = defaultDnsLookup
+): Promise<void> {
+  await resolveAndAssertSafePublicAddresses(hostname, lookupImpl);
 }
 
 export class ExternalUrlValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ExternalUrlValidationError";
+  }
+}
+
+export class ResponseSizeLimitError extends Error {
+  readonly statusCode = 413;
+  constructor(message: string) {
+    super(message);
+    this.name = "ResponseSizeLimitError";
   }
 }
 
@@ -199,4 +227,212 @@ export function assertSafeExternalFetchUrl(
   }
 
   return parsed;
+}
+
+export interface PinnedHttpsFetchResult {
+  status: number;
+  headers: Headers;
+  remoteAddress: string;
+  body: Uint8Array;
+}
+
+/**
+ * Executes a single-hop HTTPS GET request whose TCP socket is pinned strictly
+ * to DNS-verified public IPs (preventing TOCTOU DNS rebinding) AND inspects the
+ * live socket's `remoteAddress` upon connect before reading any response bytes.
+ */
+export async function pinnedHttpsGetSingleHop(
+  url: URL,
+  options: {
+    dnsLookup?: DnsLookupFn;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    maxBytes?: number;
+    allowedHosts?: readonly string[];
+  } = {}
+): Promise<PinnedHttpsFetchResult> {
+  const safeParsed = assertSafeExternalFetchUrl(
+    url.toString(),
+    options.allowedHosts
+  );
+  const resolved = await resolveAndAssertSafePublicAddresses(
+    safeParsed.hostname,
+    options.dnsLookup
+  );
+  const chosen = resolved[0]!;
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
+
+  return new Promise<PinnedHttpsFetchResult>((resolve, reject) => {
+    let settled = false;
+    let wallClockTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearWallTimer = () => {
+      if (wallClockTimer !== null) {
+        clearTimeout(wallClockTimer);
+        wallClockTimer = null;
+      }
+    };
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearWallTimer();
+      reject(err);
+    };
+    const finishOk = (value: PinnedHttpsFetchResult) => {
+      if (settled) return;
+      settled = true;
+      clearWallTimer();
+      resolve(value);
+    };
+
+    const req = https.request(
+      {
+        agent: false,
+        protocol: "https:",
+        hostname: safeParsed.hostname,
+        port: safeParsed.port ? Number(safeParsed.port) : 443,
+        path: `${safeParsed.pathname}${safeParsed.search}`,
+        method: "GET",
+        servername: safeParsed.hostname.replace(/^\[|\]$/g, ""),
+        headers: {
+          "Accept-Encoding": "gzip, deflate, br",
+          ...(options.headers ?? {}),
+        },
+        lookup: (
+          _hostname: string,
+          lookupOpts: { all?: boolean },
+          cb: (
+            err: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number
+          ) => void
+        ) => {
+          if (lookupOpts && lookupOpts.all) {
+            cb(null, [{ address: chosen.address, family: chosen.family }]);
+          } else {
+            cb(null, chosen.address, chosen.family);
+          }
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const socketRemote = res.socket?.remoteAddress;
+        if (!socketRemote || isPrivateOrReservedIp(socketRemote)) {
+          res.destroy();
+          finishErr(
+            new ExternalUrlValidationError(
+              `Blocked actual socket connection to non-public remote address (${socketRemote ?? "unknown"}).`
+            )
+          );
+          return;
+        }
+
+        const respHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item);
+          } else if (typeof v === "string") {
+            respHeaders.set(k, v);
+          }
+        }
+
+        const encoding = (res.headers["content-encoding"] ?? "")
+          .toString()
+          .toLowerCase();
+        let stream: NodeJS.ReadableStream = res;
+        if (encoding.includes("gzip")) {
+          const gunzip = zlib.createGunzip();
+          res.on("error", (e) => gunzip.destroy(e));
+          stream = res.pipe(gunzip);
+        } else if (encoding.includes("deflate")) {
+          const inflate = zlib.createInflate();
+          res.on("error", (e) => inflate.destroy(e));
+          stream = res.pipe(inflate);
+        } else if (encoding.includes("br")) {
+          const brotli = zlib.createBrotliDecompress();
+          res.on("error", (e) => brotli.destroy(e));
+          stream = res.pipe(brotli);
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        stream.on("data", (chunk: Buffer) => {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            res.destroy();
+            if ("destroy" in stream && typeof stream.destroy === "function") {
+              stream.destroy();
+            }
+            finishErr(
+              new ResponseSizeLimitError(
+                `Document exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB safety limit.`
+              )
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        stream.on("end", () => {
+          const combined = Buffer.concat(chunks, totalBytes);
+          finishOk({
+            status: res.statusCode ?? 500,
+            headers: respHeaders,
+            remoteAddress: socketRemote,
+            body: new Uint8Array(
+              combined.buffer,
+              combined.byteOffset,
+              combined.byteLength
+            ),
+          });
+        });
+
+        stream.on("error", (err: Error) => {
+          finishErr(err);
+        });
+      }
+    );
+
+    req.on("socket", (socket) => {
+      const verifyRemote = () => {
+        const addr = socket.remoteAddress;
+        if (addr && isPrivateOrReservedIp(addr)) {
+          req.destroy(
+            new ExternalUrlValidationError(
+              `Blocked actual socket connection to private/reserved destination IP (${addr}).`
+            )
+          );
+        }
+      };
+      if (socket.remoteAddress) {
+        verifyRemote();
+      } else {
+        socket.once("connect", verifyRemote);
+      }
+    });
+
+    req.on("timeout", () => {
+      req.destroy(
+        new Error(`Request to ${safeParsed.hostname} timed out after ${timeoutMs}ms.`)
+      );
+    });
+
+    req.on("error", (err: Error) => {
+      finishErr(err);
+    });
+
+    wallClockTimer = setTimeout(() => {
+      const err = new Error(
+        `Request to ${safeParsed.hostname} timed out after ${timeoutMs}ms.`
+      );
+      finishErr(err);
+      req.destroy(err);
+    }, timeoutMs);
+    if (typeof wallClockTimer.unref === "function") {
+      wallClockTimer.unref();
+    }
+
+    req.end();
+  });
 }

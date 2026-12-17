@@ -1,6 +1,7 @@
 import { classifyOpportunityTaxonomy } from "../../intelligence/taxonomy";
 import { RateLimitedHttpClient } from "../http-client";
 import {
+  computeCanonicalGroupKey,
   detectEligibilitySignals,
   extractIsoTimezoneLabel,
   isDeadlineExpired,
@@ -249,9 +250,15 @@ export function normalizeUkContractsFinderRelease(
     description,
     serviceCategory,
     normalizedServiceCategory: taxonomy.normalizedServiceCategory,
+    procurementScopeType: taxonomy.procurementScopeType,
     procurementMethod: taxonomy.procurementMethod,
     taxonomyConfidence: taxonomy.confidence,
     taxonomySignals: taxonomy.signals,
+    canonicalGroupKey: computeCanonicalGroupKey({
+      sourceId: "uk_contracts_finder",
+      buyerOrganization: raw.buyer?.name?.trim() || null,
+      title,
+    }),
     cpvCodes,
     country,
     deliveryLocation: location,

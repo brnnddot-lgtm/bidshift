@@ -6,10 +6,15 @@ import type { CompanyWorkspaceBundle } from "../company-dna-types";
 import {
   classifyOpportunityTaxonomy,
   type NormalizedServiceCategory,
+  type ProcurementScopeType,
   type TaxonomyConfidence,
 } from "../intelligence/taxonomy";
 import { matchOpportunityToCompany } from "./matching";
-import { computeOpportunityContentHash } from "./normalize";
+import {
+  computeCanonicalGroupKey,
+  computeOpportunityContentHash,
+  extractAmendmentNote,
+} from "./normalize";
 import type {
   AiUsageSummary,
   DiscoveredOpportunityRecord,
@@ -17,6 +22,7 @@ import type {
   NormalizedDiscoveredOpportunity,
   OpportunityDocumentLink,
   OpportunityQueryFilters,
+  OpportunityRevisionEntry,
   RadarSourceHealthRecord,
   RadarSourceId,
   RadarSourceStatus,
@@ -138,6 +144,9 @@ export function mapDiscoveredOpportunityRow(
     normalizedServiceCategory: row.normalized_service_category
       ? (String(row.normalized_service_category) as NormalizedServiceCategory)
       : fallbackTaxonomy?.normalizedServiceCategory ?? "Other industries",
+    procurementScopeType: row.procurement_scope_type
+      ? (String(row.procurement_scope_type) as ProcurementScopeType)
+      : fallbackTaxonomy?.procurementScopeType ?? "standard_procurement",
     procurementMethod: row.procurement_method
       ? String(row.procurement_method)
       : fallbackTaxonomy?.procurementMethod ?? null,
@@ -147,6 +156,21 @@ export function mapDiscoveredOpportunityRow(
     taxonomySignals: row.taxonomy_signals_json
       ? parseJsonArray<string>(row.taxonomy_signals_json)
       : fallbackTaxonomy?.signals ?? [],
+    canonicalGroupKey: row.canonical_group_key
+      ? String(row.canonical_group_key)
+      : computeCanonicalGroupKey({
+          sourceId,
+          buyerOrganization: row.buyer_organization
+            ? String(row.buyer_organization)
+            : null,
+          title,
+        }),
+    supersededByOpportunityId: row.superseded_by_opportunity_id
+      ? String(row.superseded_by_opportunity_id)
+      : null,
+    revisionHistory: parseJsonArray<OpportunityRevisionEntry>(
+      row.revision_history_json
+    ),
     cpvCodes,
     country: row.country ? String(row.country) : null,
     deliveryLocation: row.delivery_location
@@ -319,11 +343,19 @@ export async function upsertNormalizedOpportunities(
     await Promise.all(
       chunk.map(async ({ item, existingId, contentHash }) => {
         const rowId = existingId ?? `opp_${crypto.randomUUID()}`;
+        const canonicalKey =
+          item.canonicalGroupKey ??
+          computeCanonicalGroupKey({
+            sourceId: item.sourceId,
+            buyerOrganization: item.buyerOrganization,
+            title: item.title,
+          });
         await query(
           `INSERT INTO discovered_opportunities (
              id, source_id, external_id, external_reference, title, buyer_organization,
-             description, service_category, normalized_service_category, procurement_method,
-             taxonomy_confidence, taxonomy_signals_json, cpv_codes, country, delivery_location, language,
+             description, service_category, normalized_service_category, procurement_scope_type,
+             procurement_method, taxonomy_confidence, taxonomy_signals_json, canonical_group_key,
+             cpv_codes, country, delivery_location, language,
              published_at, submission_deadline_at, deadline_timezone, deadline_display,
              is_expired, contract_value_min, contract_value_max, contract_currency,
              eligibility_restrictions, international_eligible, notice_url, documents_json,
@@ -332,11 +364,12 @@ export async function upsertNormalizedOpportunities(
            VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10,
-             $11, $12::jsonb, $13::jsonb, $14, $15, $16,
-             $17, $18, $19, $20,
-             $21, $22, $23, $24,
-             $25::jsonb, $26, $27, $28::jsonb,
-             $29, $30, $31::jsonb, $32, NOW()
+             $11, $12, $13::jsonb, $14,
+             $15::jsonb, $16, $17, $18,
+             $19, $20, $21, $22,
+             $23, $24, $25, $26,
+             $27::jsonb, $28, $29, $30::jsonb,
+             $31, $32, $33::jsonb, $34, NOW()
            )
            ON CONFLICT (source_id, external_id) DO UPDATE SET
              external_reference = EXCLUDED.external_reference,
@@ -345,9 +378,11 @@ export async function upsertNormalizedOpportunities(
              description = EXCLUDED.description,
              service_category = EXCLUDED.service_category,
              normalized_service_category = EXCLUDED.normalized_service_category,
+             procurement_scope_type = EXCLUDED.procurement_scope_type,
              procurement_method = EXCLUDED.procurement_method,
              taxonomy_confidence = EXCLUDED.taxonomy_confidence,
              taxonomy_signals_json = EXCLUDED.taxonomy_signals_json,
+             canonical_group_key = EXCLUDED.canonical_group_key,
              cpv_codes = EXCLUDED.cpv_codes,
              country = EXCLUDED.country,
              delivery_location = EXCLUDED.delivery_location,
@@ -380,9 +415,11 @@ export async function upsertNormalizedOpportunities(
             item.description,
             item.serviceCategory,
             item.normalizedServiceCategory ?? null,
+            item.procurementScopeType ?? "standard_procurement",
             item.procurementMethod ?? null,
             item.taxonomyConfidence ?? null,
             JSON.stringify(item.taxonomySignals ?? []),
+            canonicalKey,
             JSON.stringify(item.cpvCodes),
             item.country,
             item.deliveryLocation,
@@ -412,6 +449,86 @@ export async function upsertNormalizedOpportunities(
   }
 
   return { insertedCount, updatedCount, duplicateCount };
+}
+
+export async function reconcileCrossRevisionDuplicates(
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<{
+  groupsResolved: number;
+  supersededMarked: number;
+}> {
+  const dupGroups = await query(
+    `SELECT canonical_group_key
+     FROM discovered_opportunities
+     WHERE canonical_group_key IS NOT NULL
+     GROUP BY canonical_group_key
+     HAVING COUNT(*) > 1`,
+    []
+  );
+
+  if (dupGroups.length === 0) {
+    return { groupsResolved: 0, supersededMarked: 0 };
+  }
+
+  let groupsResolved = 0;
+  let supersededMarked = 0;
+
+  for (const grp of dupGroups) {
+    const groupKey = String(grp.canonical_group_key);
+    const members = await query(
+      `SELECT id, external_id, external_reference, description, published_at,
+              submission_deadline_at, deadline_display, is_expired, notice_url, updated_at
+       FROM discovered_opportunities
+       WHERE canonical_group_key = $1
+       ORDER BY is_expired ASC,
+                published_at DESC NULLS LAST,
+                submission_deadline_at DESC NULLS LAST,
+                updated_at DESC NULLS LAST`,
+      [groupKey]
+    );
+    if (members.length < 2) continue;
+
+    const winner = members[0]!;
+    const winnerId = String(winner.id);
+
+    const history: OpportunityRevisionEntry[] = members.map((m, idx) => ({
+      opportunityId: String(m.id),
+      externalId: String(m.external_id),
+      externalReference: m.external_reference ? String(m.external_reference) : null,
+      publishedAt: toIsoOrNull(m.published_at),
+      submissionDeadlineAt: toIsoOrNull(m.submission_deadline_at),
+      deadlineDisplay: m.deadline_display ? String(m.deadline_display) : null,
+      noticeUrl: String(m.notice_url),
+      updateNote: extractAmendmentNote(String(m.description ?? "")),
+      isLatest: idx === 0,
+    }));
+
+    await query(
+      `UPDATE discovered_opportunities
+       SET superseded_by_opportunity_id = NULL,
+           revision_history_json = $2::jsonb,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [winnerId, JSON.stringify(history)]
+    );
+
+    const supersededIds = members.slice(1).map((m) => String(m.id));
+    if (supersededIds.length > 0) {
+      await query(
+        `UPDATE discovered_opportunities
+         SET superseded_by_opportunity_id = $1,
+             revision_history_json = $2::jsonb,
+             updated_at = NOW()
+         WHERE id = ANY($3::text[])`,
+        [winnerId, JSON.stringify(history), supersededIds]
+      );
+      supersededMarked += supersededIds.length;
+    }
+
+    groupsResolved++;
+  }
+
+  return { groupsResolved, supersededMarked };
 }
 
 export async function markExpiredDiscoveredOpportunities(
@@ -733,6 +850,10 @@ export async function queryMatchedOpportunitiesForUser(
   const whereClauses: string[] = [];
   const values: unknown[] = [params.userId];
   let idx = 2;
+
+  if (filters.tab !== "saved") {
+    whereClauses.push(`d.superseded_by_opportunity_id IS NULL`);
+  }
 
   if (filters.sourceId && filters.sourceId !== "all") {
     whereClauses.push(`d.source_id = $${idx++}`);

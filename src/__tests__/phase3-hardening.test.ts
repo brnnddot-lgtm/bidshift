@@ -161,8 +161,8 @@ function createLockSimHarness(sourceId: "world_bank" | "uk_contracts_finder" = "
       opps.set(String(params[2]), {
         id: String(params[0]),
         external_id: String(params[2]),
-        content_hash: String(params[27]),
-        is_expired: Boolean(params[16]),
+        content_hash: String(params[33] ?? params[params.length - 1]),
+        is_expired: Boolean(params[22]),
       });
       sourceRow.total_synced_count = opps.size;
       return [];

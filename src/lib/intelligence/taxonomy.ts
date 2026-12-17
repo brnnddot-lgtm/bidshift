@@ -21,6 +21,25 @@ export const NormalizedServiceCategorySchema = z.enum(
   NORMALIZED_SERVICE_CATEGORIES
 );
 
+export const PROCUREMENT_SCOPE_TYPES = [
+  "custom_software_development",
+  "website_and_cms",
+  "software_implementation",
+  "software_license",
+  "hardware_purchase",
+  "individual_consultant",
+  "it_advisory_firm",
+  "cybersecurity_services",
+  "cloud_managed_services",
+  "data_and_ai",
+  "digital_design_and_marketing",
+  "standard_procurement",
+] as const;
+
+export type ProcurementScopeType = (typeof PROCUREMENT_SCOPE_TYPES)[number];
+
+export const ProcurementScopeTypeSchema = z.enum(PROCUREMENT_SCOPE_TYPES);
+
 export type TaxonomyConfidence = "high" | "medium" | "low";
 
 export interface TaxonomyClassificationInput {
@@ -34,6 +53,7 @@ export interface TaxonomyClassificationInput {
 
 export interface TaxonomyClassificationResult {
   normalizedServiceCategory: NormalizedServiceCategory;
+  procurementScopeType: ProcurementScopeType;
   procurementMethod: string | null;
   confidence: TaxonomyConfidence;
   signals: string[];
@@ -55,20 +75,37 @@ const OTHER_INDUSTRY_STRONG_PATTERNS: RegExp[] = [
 ];
 
 const OTHER_INDUSTRY_CPV_PREFIXES = [
-  "03", "09", "14", "15", "16", "18", "19", "22", "24", "31", "33", "34",
-  "35", "37", "38", "39", "42", "43", "44", "45", "50", "51", "55", "60",
-  "63", "65", "70", "71", "77", "80", "85", "90", "92", "98",
+  "03", "09", "14", "15", "16", "18", "19", "22", "24", "30", "31", "33",
+  "34", "35", "37", "38", "39", "42", "43", "44", "45", "50", "51", "55",
+  "60", "63", "65", "70", "71", "77", "80", "85", "90", "92", "98",
 ];
+
+const HARDWARE_PURCHASE_PATTERNS: RegExp[] = [
+  /\b(physical\s+(?:domain\s+controller\s+)?servers?|new\s+hardware|hardware\s+support\s+contract|desktop\s+(?:and\s+laptop\s+)?computers?|laptop\s+computers?|student\s+computers?|interactive\s+touchscreens?|network\s+switches|workstations?|printers?\s+and\s+scanners?|supply\s+and\s+delivery\s+of\s+.*computers?)\b/i,
+];
+
+const SOFTWARE_LICENSE_PATTERNS: RegExp[] = [
+  /\b(software\s+(?:subscription\s+)?licen[cs]es?|reseller\s+services|licen[cs]e\s+management\s+services|reprocurement\s*[-:]\s*.*licen[cs]es?|enterprise\s+software\s+licen[cs]es?|saas\s+subscription\s+renewal|microsoft\s+(?:enterprise\s+)?agreement|servicenow\s+licen[cs]es?)\b/i,
+];
+
+const IMPLEMENTATION_OR_CUSTOM_BUILD_PATTERN =
+  /\b(custom\s+software|bespoke\s+(?:software|development|application|platform)|design\s+and\s+build|software\s+development\s+services|web\s+application\s+development|mobile\s+app\s+development|api\s+development|custom\s+coding|cloud\s+migration|implementation\s+(?:services|partner|and\s+ongoing\s+support)|integration\s+services|design,?\s+implement\s+and\s+support|crm\s+(?:platform|solution|system)|customer\s+relationship\s+management|curriculum\s+management\s+system)\b/i;
+
+const SAAS_OR_COTS_IMPLEMENTATION_PATTERN =
+  /\b(crm\s+platform|customer\s+relationship\s+management|curriculum\s+management\s+system|erp\s+(?:system|implementation)|cloud[- ]based\s+system|commercial\s+off[- ]the[- ]shelf|cots|configurable\s+platform|software\s+package|implementation\s+partner|licences,\s*implementation\s+and\s+ongoing\s+support)\b/i;
+
+const INDIVIDUAL_CONSULTANT_PATTERN =
+  /\b(individual\s+consultant|individual\s+technical\s+advisor|hiring\s+of\s+.*\s+as\s+an\s+individual|recruitment\s+of\s+an?\s+individual|consultor\s+individual|this\s+reoi\s+is\s+for\s+an\s+individual\s+consultant)\b/i;
 
 const CATEGORY_RULES: CategoryRule[] = [
   {
     category: "Website development",
     cpvPrefixes: ["72413", "7242", "7221224", "722124", "7241"],
     strongTerms: [
-      /\b(website redesign|web redesign|new website|corporate website|public website|website development|web portal|content management system|web cms|headless cms|cms website|drupal|wordpress|joomla|webflow|landing page|microsite)\b/i,
+      /\b(website redesign|web redesign|new website|corporate website|public website|website development|web portal|content management system|web cms|headless cms|cms website|drupal|wordpress|joomla|webflow|landing page|microsite|municipal website)\b/i,
     ],
     supportingTerms: [
-      /\b(website|web-based platform|web design|wcag|responsive web|web accessibility|seo-ready site)\b/i,
+      /\b(website|web-based platform|web design|wcag|responsive web|web accessibility|seo-ready site|web hosting)\b/i,
     ],
   },
   {
@@ -95,7 +132,7 @@ const CATEGORY_RULES: CategoryRule[] = [
     category: "Cybersecurity",
     cpvPrefixes: ["7221273", "728", "7971", "4873"],
     strongTerms: [
-      /\b(cybersecurity|cyber security|penetration testing|pen test|vulnerability assessment|siem|soc operations|zero trust|iso 27001|information security|infosec|threat intelligence|ransomware|firewall management)\b/i,
+      /\b(cybersecurity|cyber security|penetration testing|pen test|vulnerability assessment|vulnerability and security assessment|siem|soc operations|zero trust|iso 27001|information security|infosec|threat intelligence|ransomware|firewall management)\b/i,
     ],
     supportingTerms: [
       /\b(security audit|iam|identity and access|data protection|gdpr compliance|encryption)\b/i,
@@ -103,9 +140,9 @@ const CATEGORY_RULES: CategoryRule[] = [
   },
   {
     category: "Cloud infrastructure",
-    cpvPrefixes: ["72317", "72514", "4882", "72318"],
+    cpvPrefixes: ["72317", "72514", "72318"],
     strongTerms: [
-      /\b(cloud migration|cloud infrastructure|cloud hosting|aws|amazon web services|microsoft azure|google cloud|gcp|kubernetes|terraform|devops|ci\/cd|saas hosting|iaas|paas|managed hosting|cloud architecture)\b/i,
+      /\b(cloud migration|cloud infrastructure|cloud hosting|cloud service provider|aws|amazon web services|microsoft azure|google cloud|gcp|kubernetes|terraform|devops|ci\/cd|saas hosting|iaas|paas|managed hosting|cloud architecture)\b/i,
     ],
     supportingTerms: [
       /\b(cloud|virtualization|server infrastructure|data center|backup and disaster recovery)\b/i,
@@ -135,7 +172,7 @@ const CATEGORY_RULES: CategoryRule[] = [
     category: "Software development",
     cpvPrefixes: ["7221", "7223", "7226", "480", "482", "483", "484", "485", "489"],
     strongTerms: [
-      /\b(software development|application development|custom software|mobile app|ios and android|web application|full-stack|api integration|microservices|erp system|crm implementation|software engineering|next\.js|react|node\.js|python|saas platform)\b/i,
+      /\b(software development|application development|custom software|mobile app|ios and android|web application|full-stack|api integration|microservices|erp system|crm implementation|crm platform|crm solution|customer relationship management|curriculum management system|software engineering|next\.js|react|node\.js|python|saas platform|model design and build)\b/i,
     ],
     supportingTerms: [
       /\b(software package|information system|digital platform|portal development|agile delivery|system integration|testing and qa)\b/i,
@@ -145,7 +182,7 @@ const CATEGORY_RULES: CategoryRule[] = [
     category: "IT consultancy",
     cpvPrefixes: ["720", "721", "7222", "7224", "7225", "725", "726", "729"],
     strongTerms: [
-      /\b(it consultancy|it consulting|information technology consultancy|digital transformation|enterprise architecture|it strategy|ict advisory|systems architecture|technical advisory|technical advisor|technical oversight|it assessment|cio advisory|it service management|itsm)\b/i,
+      /\b(it consultancy|it consulting|information technology consultancy|digital transformation|enterprise architecture|it strategy|ict advisory|systems architecture|technical advisory|technical advisor|technical oversight|it assessment|cio advisory|it service management|itsm|quality assurance and testing for it)\b/i,
     ],
     supportingTerms: [
       /\b(information systems|ict|computer-related|digitalization|technology roadmap|it support|managed it)\b/i,
@@ -186,9 +223,10 @@ function extractProcurementMethod(input: TaxonomyClassificationInput): string | 
       : null;
 
   if (wbMethod) {
-    const withCode = wbCode && !wbMethod.toLowerCase().includes(wbCode.toLowerCase())
-      ? `${wbMethod} (${wbCode})`
-      : wbMethod;
+    const withCode =
+      wbCode && !wbMethod.toLowerCase().includes(wbCode.toLowerCase())
+        ? `${wbMethod} (${wbCode})`
+        : wbMethod;
     return noticeType ? `${noticeType} · ${withCode}` : withCode;
   }
 
@@ -230,6 +268,52 @@ export function classifyOpportunityTaxonomy(
   const signals: string[] = [];
   if (procurementMethod) {
     signals.push(`Procurement method separated: ${procurementMethod}`);
+  }
+
+  const isIndividualConsultant =
+    (procurementMethod && /individual consultant|\bindv\b/i.test(procurementMethod)) ||
+    INDIVIDUAL_CONSULTANT_PATTERN.test(fullText);
+
+  if (isIndividualConsultant) {
+    signals.push("Individual Consultant opportunity (restricted to individual applicants)");
+  }
+
+  const hasCustomBuildOrImplSignals =
+    IMPLEMENTATION_OR_CUSTOM_BUILD_PATTERN.test(fullText);
+  const isHardwarePurchase =
+    !hasCustomBuildOrImplSignals &&
+    (HARDWARE_PURCHASE_PATTERNS.some((p) => p.test(fullText)) ||
+      (cpvs.some((c) => c.startsWith("302") || c.startsWith("4882")) &&
+        /\b(hardware|physical|computers?|laptops?|desktops?|servers?|touchscreens?)\b/i.test(
+          weightedTitle
+        )));
+
+  if (isHardwarePurchase) {
+    signals.push("Hardware/equipment procurement detected (excluded from digital services)");
+    return {
+      normalizedServiceCategory: "Other industries",
+      procurementScopeType: "hardware_purchase",
+      procurementMethod,
+      confidence: "high",
+      signals: Array.from(new Set(signals)).slice(0, 6),
+    };
+  }
+
+  const isSoftwareLicenseOnly =
+    !hasCustomBuildOrImplSignals &&
+    SOFTWARE_LICENSE_PATTERNS.some((p) => p.test(fullText));
+
+  if (isSoftwareLicenseOnly) {
+    signals.push(
+      "Software license/reseller procurement detected (distinguished from custom development)"
+    );
+    return {
+      normalizedServiceCategory: "Other industries",
+      procurementScopeType: "software_license",
+      procurementMethod,
+      confidence: "high",
+      signals: Array.from(new Set(signals)).slice(0, 6),
+    };
   }
 
   const scores = new Map<NormalizedServiceCategory, number>();
@@ -333,8 +417,41 @@ export function classifyOpportunityTaxonomy(
     confidence = "medium";
   }
 
+  let procurementScopeType: ProcurementScopeType = "standard_procurement";
+  if (isIndividualConsultant) {
+    procurementScopeType = "individual_consultant";
+  } else if (bestCategory === "Website development") {
+    procurementScopeType = "website_and_cms";
+  } else if (bestCategory === "Software development") {
+    procurementScopeType =
+      SAAS_OR_COTS_IMPLEMENTATION_PATTERN.test(fullText) &&
+      !/custom\s+software|bespoke\s+development|model\s+design\s+and\s+build/i.test(
+        fullText
+      )
+        ? "software_implementation"
+        : "custom_software_development";
+  } else if (bestCategory === "Cybersecurity") {
+    procurementScopeType = "cybersecurity_services";
+  } else if (bestCategory === "Cloud infrastructure") {
+    procurementScopeType = "cloud_managed_services";
+  } else if (bestCategory === "Data and analytics") {
+    procurementScopeType = "data_and_ai";
+  } else if (
+    bestCategory === "UI/UX design" ||
+    bestCategory === "Branding" ||
+    bestCategory === "Digital marketing"
+  ) {
+    procurementScopeType = "digital_design_and_marketing";
+  } else if (
+    bestCategory === "IT consultancy" ||
+    bestCategory === "Research and consulting"
+  ) {
+    procurementScopeType = "it_advisory_firm";
+  }
+
   return {
     normalizedServiceCategory: bestCategory,
+    procurementScopeType,
     procurementMethod,
     confidence,
     signals: Array.from(new Set(signals)).slice(0, 6),

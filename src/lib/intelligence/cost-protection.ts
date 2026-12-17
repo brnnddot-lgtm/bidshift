@@ -16,6 +16,17 @@ function getDefaultQueryExecutor(): QueryExecutor {
 
 export const DEFAULT_GEMINI_FLASH_LITE_CALL_USD = 0.0008;
 export const DEFAULT_BUDGET_RESERVATION_USD = 0.002;
+export const GLOBAL_LIVE_TEST_MAX_USD = 2.0;
+
+export interface GlobalLiveTestBudgetStatus {
+  maxTotalUsd: number;
+  spentUsd: number;
+  reservedUsd: number;
+  remainingUsd: number;
+  completedCalls: number;
+  cacheHits: number;
+  isExceeded: boolean;
+}
 
 export interface AiBudgetPolicy {
   userId: string;
@@ -134,23 +145,26 @@ export async function getUserAiBudgetStatus(
     query(
       `SELECT
          COALESCE(SUM(estimated_cost_usd) FILTER (
-           WHERE cache_hit = FALSE
-             AND (status = 'completed' OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
+           WHERE COALESCE(is_live_test, FALSE) = FALSE
+             AND cache_hit = FALSE
+             AND (status IN ('completed', 'uncertain_timeout') OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
              AND created_at >= date_trunc('day', NOW())
          ), 0)::float8 AS daily_spend,
          COALESCE(SUM(estimated_cost_usd) FILTER (
-           WHERE cache_hit = FALSE
-             AND (status = 'completed' OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
+           WHERE COALESCE(is_live_test, FALSE) = FALSE
+             AND cache_hit = FALSE
+             AND (status IN ('completed', 'uncertain_timeout') OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
              AND created_at >= NOW() - INTERVAL '30 days'
          ), 0)::float8 AS monthly_spend,
          COALESCE(SUM(estimated_cost_usd) FILTER (
-           WHERE cache_hit = FALSE
+           WHERE COALESCE(is_live_test, FALSE) = FALSE
+             AND cache_hit = FALSE
              AND status = 'reserved'
              AND created_at >= NOW() - INTERVAL '15 minutes'
          ), 0)::float8 AS active_reserved,
-         COUNT(*) FILTER (WHERE cache_hit = FALSE AND status = 'completed' AND created_at >= date_trunc('day', NOW()))::int AS calls_today,
-         COUNT(*) FILTER (WHERE cache_hit = FALSE AND status = 'completed' AND created_at >= NOW() - INTERVAL '30 days')::int AS calls_30d,
-         COUNT(*) FILTER (WHERE cache_hit = TRUE AND created_at >= NOW() - INTERVAL '30 days')::int AS cache_hits_30d
+         COUNT(*) FILTER (WHERE COALESCE(is_live_test, FALSE) = FALSE AND cache_hit = FALSE AND status IN ('completed', 'uncertain_timeout') AND created_at >= date_trunc('day', NOW()))::int AS calls_today,
+         COUNT(*) FILTER (WHERE COALESCE(is_live_test, FALSE) = FALSE AND cache_hit = FALSE AND status IN ('completed', 'uncertain_timeout') AND created_at >= NOW() - INTERVAL '30 days')::int AS calls_30d,
+         COUNT(*) FILTER (WHERE COALESCE(is_live_test, FALSE) = FALSE AND cache_hit = TRUE AND created_at >= NOW() - INTERVAL '30 days')::int AS cache_hits_30d
        FROM ai_usage_logs
        WHERE user_id = $1`,
       [userId]
@@ -299,10 +313,69 @@ export async function assertWithinAiSpendingLimit(
   return status;
 }
 
+export async function getGlobalLiveTestBudgetStatus(
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<GlobalLiveTestBudgetStatus> {
+  const [ceilingRows, usageRows] = await Promise.all([
+    query(
+      `SELECT LEAST($1::numeric, COALESCE(max_total_usd, $1::numeric))::float8 AS max_total
+       FROM ai_live_test_budget
+       WHERE id = 'phase4b_global'
+       LIMIT 1`,
+      [GLOBAL_LIVE_TEST_MAX_USD]
+    ),
+    query(
+      `SELECT
+         COALESCE(SUM(estimated_cost_usd) FILTER (
+           WHERE is_live_test = TRUE AND cache_hit = FALSE AND status IN ('completed', 'uncertain_timeout')
+         ), 0)::float8 AS spent,
+         COALESCE(SUM(estimated_cost_usd) FILTER (
+           WHERE is_live_test = TRUE AND cache_hit = FALSE AND status = 'reserved'
+             AND created_at >= NOW() - INTERVAL '15 minutes'
+         ), 0)::float8 AS reserved,
+         COUNT(*) FILTER (
+           WHERE is_live_test = TRUE AND cache_hit = FALSE AND status IN ('completed', 'uncertain_timeout')
+         )::int AS completed_calls,
+         COUNT(*) FILTER (
+           WHERE is_live_test = TRUE AND cache_hit = TRUE
+         )::int AS cache_hits
+       FROM ai_usage_logs`,
+      []
+    ),
+  ]);
+
+  const maxTotalUsd = Math.min(
+    GLOBAL_LIVE_TEST_MAX_USD,
+    Number(ceilingRows[0]?.max_total ?? GLOBAL_LIVE_TEST_MAX_USD)
+  );
+  const u = usageRows[0] ?? {};
+  const spentUsd = Number(u.spent ?? 0);
+  const reservedUsd = Number(u.reserved ?? 0);
+  const committed = spentUsd + reservedUsd;
+  const remainingUsd = Math.max(
+    0,
+    Number((maxTotalUsd - committed).toFixed(6))
+  );
+
+  return {
+    maxTotalUsd,
+    spentUsd: Number(spentUsd.toFixed(6)),
+    reservedUsd: Number(reservedUsd.toFixed(6)),
+    remainingUsd,
+    completedCalls: Number(u.completed_calls ?? 0),
+    cacheHits: Number(u.cache_hits ?? 0),
+    isExceeded: committed >= maxTotalUsd,
+  };
+}
+
 /**
- * Atomically checks budget ceilings and reserves an estimated spend slot in one
- * PostgreSQL transaction guarded by a per-user advisory lock (`pg_advisory_xact_lock`),
- * preventing concurrent requests from bypassing daily or monthly spending caps.
+ * Atomically checks budget ceilings and reserves an estimated spend slot.
+ * When executed against Neon (`!query`), uses an explicit two-statement
+ * PostgreSQL transaction (`sql.transaction`) so Statement 1 acquires
+ * `pg_advisory_xact_lock` BEFORE Statement 2 takes its READ COMMITTED snapshot
+ * of `ai_usage_logs`, guaranteeing strict serialization under concurrent calls.
+ * When `isLiveTest: true`, also enforces the global $2.00 test spending cap
+ * without modifying normal customer spending limits.
  */
 export async function reserveAiBudgetSlot(
   params: {
@@ -313,69 +386,123 @@ export async function reserveAiBudgetSlot(
     profileVersion: number | null;
     providerModel: string;
     reserveAmountUsd?: number;
+    isLiveTest?: boolean;
+    passIndex?: number;
+    sectionScope?: string | null;
   },
-  query: QueryExecutor = getDefaultQueryExecutor()
+  query?: QueryExecutor
 ): Promise<{ reservationId: string; reservedAmountUsd: number }> {
   const reserveAmountUsd = Math.max(
     0.0001,
     params.reserveAmountUsd ?? DEFAULT_BUDGET_RESERVATION_USD
   );
+  const isLiveTest = Boolean(params.isLiveTest);
   const platformMax = getPlatformMaxLimits();
   const reservationId = `ai_${crypto.randomUUID()}`;
 
-  const rows = await query(
-    `WITH locked AS (
-       SELECT pg_advisory_xact_lock(hashtext($1)) AS lock_acquired
-     ),
-     effective_policy AS (
-       SELECT
-         LEAST($2::numeric, COALESCE((SELECT daily_limit_usd FROM ai_budget_policies WHERE user_id = $1), $2::numeric)) AS daily_cap,
-         LEAST($3::numeric, COALESCE((SELECT monthly_limit_usd FROM ai_budget_policies WHERE user_id = $1), $3::numeric)) AS monthly_cap
-       FROM locked
-     ),
-     current_spend AS (
-       SELECT
-         COALESCE(SUM(estimated_cost_usd) FILTER (
-           WHERE cache_hit = FALSE
-             AND (status = 'completed' OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
-             AND created_at >= date_trunc('day', NOW())
-         ), 0) AS daily_spend,
-         COALESCE(SUM(estimated_cost_usd) FILTER (
-           WHERE cache_hit = FALSE
-             AND (status = 'completed' OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
-             AND created_at >= NOW() - INTERVAL '30 days'
-         ), 0) AS monthly_spend
-       FROM ai_usage_logs
-       WHERE user_id = $1
-     )
-     INSERT INTO ai_usage_logs (
-       id, user_id, job_id, opportunity_id, content_hash,
-       profile_version, provider_model, cache_hit, prompt_tokens, completion_tokens,
-       estimated_cost_usd, status
-     )
-     SELECT
-       $4, $1, $5, $6, $7,
-       $8, $9, FALSE, 0, 0,
-       $10, 'reserved'
-     FROM effective_policy p, current_spend s
-     WHERE (s.daily_spend + $10::numeric) <= p.daily_cap
-       AND (s.monthly_spend + $10::numeric) <= p.monthly_cap
-     RETURNING id`,
-    [
-      params.userId,
-      platformMax.daily,
-      platformMax.monthly,
-      reservationId,
-      params.jobId ?? null,
-      params.opportunityId ?? null,
-      params.contentHash,
-      params.profileVersion,
-      params.providerModel,
-      reserveAmountUsd,
-    ]
-  );
+  const cteBody = `
+    effective_policy AS (
+      SELECT
+        LEAST($2::numeric, COALESCE((SELECT daily_limit_usd FROM ai_budget_policies WHERE user_id = $1), $2::numeric)) AS daily_cap,
+        LEAST($3::numeric, COALESCE((SELECT monthly_limit_usd FROM ai_budget_policies WHERE user_id = $1), $3::numeric)) AS monthly_cap,
+        LEAST($12::numeric, COALESCE((SELECT max_total_usd FROM ai_live_test_budget WHERE id = 'phase4b_global' LIMIT 1), $12::numeric)) AS global_test_cap
+    ),
+    current_spend AS (
+      SELECT
+        COALESCE(SUM(estimated_cost_usd) FILTER (
+          WHERE user_id = $1
+            AND COALESCE(is_live_test, FALSE) = FALSE
+            AND cache_hit = FALSE
+            AND (status IN ('completed', 'uncertain_timeout') OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
+            AND created_at >= date_trunc('day', NOW())
+        ), 0) AS daily_spend,
+        COALESCE(SUM(estimated_cost_usd) FILTER (
+          WHERE user_id = $1
+            AND COALESCE(is_live_test, FALSE) = FALSE
+            AND cache_hit = FALSE
+            AND (status IN ('completed', 'uncertain_timeout') OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
+            AND created_at >= NOW() - INTERVAL '30 days'
+        ), 0) AS monthly_spend,
+        COALESCE(SUM(estimated_cost_usd) FILTER (
+          WHERE is_live_test = TRUE
+            AND cache_hit = FALSE
+            AND (status IN ('completed', 'uncertain_timeout') OR (status = 'reserved' AND created_at >= NOW() - INTERVAL '15 minutes'))
+        ), 0) AS global_test_spend
+      FROM ai_usage_logs
+    )
+    INSERT INTO ai_usage_logs (
+      id, user_id, job_id, opportunity_id, content_hash,
+      profile_version, provider_model, cache_hit, prompt_tokens, completion_tokens,
+      estimated_cost_usd, status, is_live_test, pass_index, section_scope
+    )
+    SELECT
+      $4, $1, $5, $6, $7,
+      $8, $9, FALSE, 0, 0,
+      $10, 'reserved', $11, $13, $14
+    FROM effective_policy p, current_spend s
+    WHERE (
+      $11 = TRUE AND (s.global_test_spend + $10::numeric) <= p.global_test_cap
+    ) OR (
+      $11 = FALSE
+      AND (s.daily_spend + $10::numeric) <= p.daily_cap
+      AND (s.monthly_spend + $10::numeric) <= p.monthly_cap
+    )
+    RETURNING id`;
 
-  if (!rows[0]) {
+  const insertParams = [
+    params.userId,
+    platformMax.daily,
+    platformMax.monthly,
+    reservationId,
+    params.jobId ?? null,
+    params.opportunityId ?? null,
+    params.contentHash,
+    params.profileVersion,
+    params.providerModel,
+    reserveAmountUsd,
+    isLiveTest,
+    GLOBAL_LIVE_TEST_MAX_USD,
+    Math.max(1, params.passIndex ?? 1),
+    params.sectionScope ?? null,
+  ];
+
+  let insertedRows: Record<string, unknown>[];
+  if (!query) {
+    const connectionString = process.env.DATABASE_URL?.trim();
+    if (!connectionString) {
+      throw new DatabaseConfigError();
+    }
+    const sql = neon(connectionString);
+    const lockKey = isLiveTest ? "bidsift_global_live_test_budget" : params.userId;
+    const txnResults = await sql.transaction([
+      sql.query(`SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)) AS locked`, [
+        lockKey,
+        isLiveTest ? "global" : params.userId,
+      ]),
+      sql.query(`WITH ${cteBody}`, insertParams),
+    ]);
+    insertedRows = (txnResults[1] ?? []) as Record<string, unknown>[];
+  } else {
+    insertedRows = await query(
+      `WITH locked AS (
+         SELECT pg_advisory_xact_lock(hashtext($1)) AS lock_acquired
+       ),
+       ${cteBody}`,
+      insertParams
+    );
+  }
+
+  if (!insertedRows[0]) {
+    if (isLiveTest) {
+      const testBudget = await getGlobalLiveTestBudgetStatus(query);
+      const syntheticStatus = await getUserAiBudgetStatus(params.userId, query);
+      throw new BudgetExceededError(
+        `Global live test budget limit reached ($${(
+          testBudget.spentUsd + testBudget.reservedUsd
+        ).toFixed(4)} / $${testBudget.maxTotalUsd.toFixed(2)}). Refusing to exceed $2.00 limit.`,
+        syntheticStatus
+      );
+    }
     const status = await getUserAiBudgetStatus(params.userId, query);
     throw new BudgetExceededError(
       `Concurrent AI budget reservation denied: daily ($${status.dailySpendUsd.toFixed(4)}/$${status.policy.dailyLimitUsd.toFixed(2)}) or monthly ($${status.monthlySpendUsd.toFixed(4)}/$${status.policy.monthlyLimitUsd.toFixed(2)}) limit reached.`,
@@ -394,19 +521,22 @@ export async function finalizeReservedAiUsage(
     promptTokens?: number;
     completionTokens?: number;
     estimatedCostUsd?: number;
-    status: "completed" | "released";
+    status: "completed" | "released" | "uncertain_timeout";
   },
   query: QueryExecutor = getDefaultQueryExecutor()
 ): Promise<void> {
+  // Never erase cost to $0 when provider network status is uncertain after sending HTTP request
   const actualCost =
     params.status === "released"
       ? 0
-      : (params.estimatedCostUsd ??
-          estimateModelCallCostUsd({
-            promptTokens: params.promptTokens,
-            completionTokens: params.completionTokens,
-            cacheHit: false,
-          }));
+      : params.status === "uncertain_timeout"
+        ? (params.estimatedCostUsd ?? DEFAULT_BUDGET_RESERVATION_USD)
+        : (params.estimatedCostUsd ??
+            estimateModelCallCostUsd({
+              promptTokens: params.promptTokens,
+              completionTokens: params.completionTokens,
+              cacheHit: false,
+            }));
 
   await query(
     `UPDATE ai_usage_logs
@@ -428,6 +558,97 @@ export async function finalizeReservedAiUsage(
   );
 }
 
+export async function hasCompletedUsageForJob(
+  jobId: string,
+  userId: string,
+  query: QueryExecutor = getDefaultQueryExecutor()
+): Promise<{
+  id: string;
+  estimatedCostUsd: number;
+  providerModel: string;
+  promptTokens: number;
+  completionTokens: number;
+} | null> {
+  const rows = await query(
+    `SELECT id, estimated_cost_usd, provider_model, prompt_tokens, completion_tokens
+     FROM ai_usage_logs
+     WHERE job_id = $1 AND user_id = $2 AND cache_hit = FALSE AND status = 'completed'
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [jobId, userId]
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: String(r.id),
+    estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
+    providerModel: String(r.provider_model ?? ""),
+    promptTokens: Number(r.prompt_tokens ?? 0),
+    completionTokens: Number(r.completion_tokens ?? 0),
+  };
+}
+
+export async function finalizeReservationAndCheckpointCandidates(
+  params: {
+    reservationId: string;
+    userId: string;
+    jobId: string;
+    providerModel: string;
+    promptTokens?: number;
+    completionTokens?: number;
+    estimatedCostUsd?: number;
+    candidatesJson: string;
+  },
+  query?: QueryExecutor
+): Promise<void> {
+  const actualCost =
+    params.estimatedCostUsd ??
+    estimateModelCallCostUsd({
+      promptTokens: params.promptTokens,
+      completionTokens: params.completionTokens,
+      cacheHit: false,
+    });
+  const pt = Math.max(0, params.promptTokens ?? 0);
+  const ct = Math.max(0, params.completionTokens ?? 0);
+
+  const usageSql = `UPDATE ai_usage_logs
+     SET status = 'completed',
+         prompt_tokens = $3,
+         completion_tokens = $4,
+         estimated_cost_usd = $5
+     WHERE id = $1 AND user_id = $2`;
+  const usageParams = [params.reservationId, params.userId, pt, ct, actualCost];
+
+  const jobSql = `UPDATE analysis_jobs
+     SET provider_model = $3,
+         estimated_cost_usd = $4,
+         raw_candidates_json = $5::jsonb,
+         updated_at = NOW()
+     WHERE id = $1 AND user_id = $2`;
+  const jobParams = [
+    params.jobId,
+    params.userId,
+    params.providerModel,
+    actualCost,
+    params.candidatesJson,
+  ];
+
+  if (!query) {
+    const connectionString = process.env.DATABASE_URL?.trim();
+    if (!connectionString) {
+      throw new DatabaseConfigError();
+    }
+    const sql = neon(connectionString);
+    await sql.transaction([
+      sql.query(usageSql, usageParams),
+      sql.query(jobSql, jobParams),
+    ]);
+  } else {
+    await query(usageSql, usageParams);
+    await query(jobSql, jobParams);
+  }
+}
+
 export async function recordDetailedAiUsage(
   params: {
     userId: string;
@@ -442,6 +663,7 @@ export async function recordDetailedAiUsage(
     completionTokens?: number;
     estimatedCostUsd?: number;
     status: string;
+    isLiveTest?: boolean;
   },
   query: QueryExecutor = getDefaultQueryExecutor()
 ): Promise<void> {
@@ -458,9 +680,9 @@ export async function recordDetailedAiUsage(
     `INSERT INTO ai_usage_logs (
        id, user_id, job_id, opportunity_id, brief_id, content_hash,
        profile_version, provider_model, cache_hit, prompt_tokens, completion_tokens,
-       estimated_cost_usd, status
+       estimated_cost_usd, status, is_live_test
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
     [
       `ai_${crypto.randomUUID()}`,
       params.userId,
@@ -475,6 +697,7 @@ export async function recordDetailedAiUsage(
       Math.max(0, params.completionTokens ?? 0),
       cost,
       params.status,
+      Boolean(params.isLiveTest),
     ]
   );
 }

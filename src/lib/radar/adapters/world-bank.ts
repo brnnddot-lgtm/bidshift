@@ -1,6 +1,7 @@
 import { classifyOpportunityTaxonomy } from "../../intelligence/taxonomy";
 import { RateLimitedHttpClient } from "../http-client";
 import {
+  computeCanonicalGroupKey,
   detectEligibilitySignals,
   isDeadlineExpired,
   stripHtmlToCleanText,
@@ -67,6 +68,19 @@ function extractUrlsFromText(text: string): OpportunityDocumentLink[] {
     const clean = raw.replace(/[.,;]+$/, "");
     const safe = validateExternalHttpUrl(clean);
     if (!safe || seen.has(safe)) continue;
+    try {
+      const parsed = new URL(safe);
+      // Skip bare organizational homepages (e.g. "Website: https://mf.rks-gov.net/")
+      // and generic World Bank reference links that are not procurement attachments.
+      if ((parsed.pathname === "/" || parsed.pathname === "") && !parsed.search) {
+        continue;
+      }
+      if (parsed.hostname.endsWith("worldbank.org")) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
     seen.add(safe);
     links.push({
       id: `doc_${links.length + 1}`,
@@ -215,9 +229,15 @@ export function normalizeWorldBankNotice(
     description,
     serviceCategory,
     normalizedServiceCategory: taxonomy.normalizedServiceCategory,
+    procurementScopeType: taxonomy.procurementScopeType,
     procurementMethod: taxonomy.procurementMethod,
     taxonomyConfidence: taxonomy.confidence,
     taxonomySignals: taxonomy.signals,
+    canonicalGroupKey: computeCanonicalGroupKey({
+      sourceId: "world_bank",
+      buyerOrganization: buyer,
+      title,
+    }),
     cpvCodes: [],
     country,
     deliveryLocation: country,

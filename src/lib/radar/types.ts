@@ -1,5 +1,6 @@
 import type {
   NormalizedServiceCategory,
+  ProcurementScopeType,
   TaxonomyConfidence,
 } from "../intelligence/taxonomy";
 
@@ -39,6 +40,18 @@ export interface OpportunityDocumentLink {
   language: string | null;
 }
 
+export interface OpportunityRevisionEntry {
+  opportunityId: string;
+  externalId: string;
+  externalReference: string | null;
+  publishedAt: string | null;
+  submissionDeadlineAt: string | null;
+  deadlineDisplay: string | null;
+  noticeUrl: string;
+  updateNote: string | null;
+  isLatest: boolean;
+}
+
 export interface NormalizedDiscoveredOpportunity {
   sourceId: RadarSourceId;
   externalId: string;
@@ -48,9 +61,13 @@ export interface NormalizedDiscoveredOpportunity {
   description: string;
   serviceCategory: string | null;
   normalizedServiceCategory?: NormalizedServiceCategory | null;
+  procurementScopeType?: ProcurementScopeType | null;
   procurementMethod?: string | null;
   taxonomyConfidence?: TaxonomyConfidence | null;
   taxonomySignals?: string[];
+  canonicalGroupKey?: string | null;
+  supersededByOpportunityId?: string | null;
+  revisionHistory?: OpportunityRevisionEntry[];
   cpvCodes: string[];
   country: string | null;
   deliveryLocation: string | null;

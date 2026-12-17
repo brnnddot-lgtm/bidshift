@@ -420,8 +420,8 @@ describe("Phase 3 — Opportunity Radar", () => {
         store.set(key, {
           id: String(params[0]),
           external_id: String(params[2]),
-          content_hash: String(params[31]),
-          is_expired: Boolean(params[20]),
+          content_hash: String(params[33]),
+          is_expired: Boolean(params[22]),
         });
         return [];
       }

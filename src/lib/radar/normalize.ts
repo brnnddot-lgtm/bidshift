@@ -8,32 +8,77 @@ const ENTITY_MAP: Record<string, string> = {
   "&gt;": ">",
   "&quot;": '"',
   "&#39;": "'",
+  "&apos;": "'",
   "&ldquo;": '"',
   "&rdquo;": '"',
   "&rsquo;": "'",
   "&lsquo;": "'",
+  "&laquo;": "«",
+  "&raquo;": "»",
   "&ndash;": "-",
   "&mdash;": "—",
+  "&deg;": "°",
+  "&hellip;": "...",
+  "&euro;": "€",
+  "&Ecirc;": "Ê",
+  "&Acirc;": "Â",
+  "&Ocirc;": "Ô",
+  "&Ugrave;": "Ù",
+  "&eacute;": "é",
+  "&egrave;": "è",
+  "&ecirc;": "ê",
+  "&euml;": "ë",
+  "&agrave;": "à",
+  "&acirc;": "â",
+  "&aacute;": "á",
+  "&icirc;": "î",
+  "&iuml;": "ï",
+  "&iacute;": "í",
+  "&ocirc;": "ô",
+  "&oacute;": "ó",
+  "&oelig;": "œ",
+  "&ugrave;": "ù",
+  "&ucirc;": "û",
+  "&uuml;": "ü",
+  "&uacute;": "ú",
+  "&ccedil;": "ç",
+  "&ntilde;": "ñ",
+  "&Eacute;": "É",
+  "&Egrave;": "È",
+  "&Agrave;": "À",
+  "&Ccedil;": "Ç",
 };
+
+export function decodeCommonHtmlEntities(input: string): string {
+  if (!input || !input.includes("&")) return input;
+  let text = input;
+  for (let pass = 0; pass < 2 && text.includes("&"); pass++) {
+    const next = text
+      .replace(
+        /&(nbsp|amp|lt|gt|quot|apos|ldquo|rdquo|rsquo|lsquo|laquo|raquo|ndash|mdash|deg|hellip|euro|eacute|egrave|ecirc|euml|agrave|acirc|aacute|icirc|iuml|iacute|ocirc|oacute|oelig|ugrave|ucirc|uuml|uacute|ccedil|ntilde|#39);/gi,
+        (match) => ENTITY_MAP[match] ?? ENTITY_MAP[match.toLowerCase()] ?? match
+      )
+      .replace(/&#(\d+);/g, (_, code) => {
+        const num = Number(code);
+        return Number.isFinite(num) && num >= 32 && num <= 255
+          ? String.fromCharCode(num)
+          : " ";
+      });
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
 
 export function stripHtmlToCleanText(raw: string): string {
   if (!raw) return "";
   let text = raw
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n")
+    .replace(/<\/?(?:span|strong|b|em|i|u|s|a|small|sub|sup|code)\b[^>]*>/gi, "")
     .replace(/<[^>]+>/g, " ");
 
-  text = text.replace(
-    /&(nbsp|amp|lt|gt|quot|ldquo|rdquo|rsquo|lsquo|ndash|mdash|#39);/gi,
-    (match) => ENTITY_MAP[match.toLowerCase()] ?? match
-  );
-
-  text = text.replace(/&#(\d+);/g, (_, code) => {
-    const num = Number(code);
-    return Number.isFinite(num) && num >= 32 && num <= 126
-      ? String.fromCharCode(num)
-      : " ";
-  });
+  text = decodeCommonHtmlEntities(text);
 
   return text
     .split("\n")
@@ -49,6 +94,44 @@ export function extractIsoTimezoneLabel(rawDate: string | null | undefined): str
   if (/Z$/i.test(trimmed)) return "UTC";
   const offsetMatch = trimmed.match(/([+-]\d{2}:\d{2})$/);
   return offsetMatch ? `UTC${offsetMatch[1]}` : null;
+}
+
+export function computeCanonicalGroupKey(params: {
+  sourceId: string;
+  buyerOrganization: string | null | undefined;
+  title: string;
+}): string | null {
+  const buyerNorm = (params.buyerOrganization ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!buyerNorm) return null;
+
+  const titleNorm = params.title
+    .toLowerCase()
+    .replace(/\(\s*(?:updated|amended|corrigendum|revision)\s*\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!titleNorm) return null;
+
+  return `${params.sourceId}::${buyerNorm}::${titleNorm}`;
+}
+
+export function extractAmendmentNote(description: string): string | null {
+  if (!description) return null;
+  const noteMatch = description.match(
+    /(?:^|\n)(NOTE:\s*This notice was updated on [^\n]{10,220})/i
+  );
+  if (noteMatch?.[1]) {
+    return noteMatch[1].trim().slice(0, 220);
+  }
+  const amendMatch = description.match(
+    /(?:^|\n)((?:Amendment|Corrigendum|Addendum|Extension notice)\s*[:\-–][^\n]{6,200})/i
+  );
+  if (amendMatch?.[1]) {
+    return amendMatch[1].trim().slice(0, 220);
+  }
+  return null;
 }
 
 export function computeOpportunityContentHash(
